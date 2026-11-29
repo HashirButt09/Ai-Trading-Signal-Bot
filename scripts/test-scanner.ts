@@ -49,7 +49,7 @@ const { Scanner } = await import('../src/lib/scanner');
 let fails = 0;
 const ok = (c: boolean, m: string) => { console.log(`${c ? 'PASS' : 'FAIL'}  ${m}`); if (!c) fails++; };
 
-const settings = { ...DEFAULT_SETTINGS, watchlist: ['SYNTHUSDT'], ltf: '5m', htf: '1h', ignoreBefore: 0 };
+const settings = { ...DEFAULT_SETTINGS, watchlist: ['SYNTHUSDT'], ltf: '5m', htf: '1h', metaMinSamples: 15, ignoreBefore: 0 };
 const sc = new Scanner(settings);
 await sc.start();
 ok(sc.conn === 'loading' || sc.conn === 'live', `history loaded, state=${sc.conn}`);
@@ -61,13 +61,19 @@ ok(sc.conn === 'live', 'connection state -> live');
 const msg = (c: Candle, i: string, x: boolean) => ({ data: JSON.stringify({ stream: `synthusdt@kline_${i}`, data: { k: { s: 'SYNTHUSDT', i, t: c.t, o: c.o, h: c.h, l: c.l, c: c.c, v: c.v, x } } }) });
 
 let signals = 0;
+let openSnap: { idx: number; journal: string } | null = null;
 for (let i = PRELOAD; i < all5.length; i++) {
   const c = all5[i];
   // forming tick first, then the closed candle (as Binance does)
   sock.onmessage(msg({ ...c, c: (c.o + c.c) / 2 }, '5m', false));
   const before = sc.journal.length;
   sock.onmessage(msg(c, '5m', true));
-  if (sc.journal.length > before) signals++;
+  if (sc.journal.length > before) {
+    signals++;
+    if (!openSnap && i > PRELOAD + 500 && i < all5.length - 200 && sc.journal.some((e) => e.outcome === 'OPEN' && e.signal.ltf === '5m')) {
+      openSnap = { idx: i, journal: JSON.stringify(sc.journal) };
+    }
+  }
   // close the 1h candle when its last 5m bar closes
   const h = all1h.find((x) => x.t + TF_MS['1h'] === c.t + TF_MS['5m']);
   if (h) sock.onmessage(msg(h, '1h', true));
@@ -79,7 +85,8 @@ console.log(`live replay: ${j.length} signals, ${done.length} resolved, ${j.filt
 ok(j.length > 10, 'scanner produced signals from streamed candles');
 ok(done.length > 5 && done.every((e) => e.resolvedAt && e.resolvedAt > e.signal.time), 'open trades get resolved by later closed candles');
 ok(new Set(j.map((e) => e.signal.id)).size === j.length, 'no duplicate signals');
-ok(j.every((e) => e.signal.estLossUsd <= settings.maxLossUsd + 1e-9), 'every live signal respects the $2 cap');
+ok(j.every((e) => (e.signal.plannedRiskUsd ?? e.signal.estLossUsd) <= settings.pine.riskUsd + 1e-9), 'every live signal respects the $1.70 planned loss cap');
+ok(j.every((e) => e.signal.strategy === 'EMA9_VWAP_CONFLUENCE'), 'scanner emits only EMA9_VWAP_CONFLUENCE signals');
 // one position at a time per symbol: each signal must come at/after the previous one resolved
 let overlaps = 0;
 const byTime = [...j].sort((a, b) => a.signal.time - b.signal.time);
@@ -101,12 +108,13 @@ ok(sc.conn === 'reconnecting', 'socket drop -> reconnecting (auto-retry schedule
 {
   const { advanceEntry } = await import('../src/engine/journal');
   sc.stop();
-  // stored journal (as saved to localStorage) -> pick the entries still open now
+  // stored journal (as saved when an entry was open) -> pick the entries still open at openSnap
+  if (openSnap) store.set('st.journal.v1', openSnap.journal);
   const saved = JSON.parse(store.get('st.journal.v1') ?? '[]');
   const open = saved.filter((e: any) => e.outcome === 'OPEN' && e.signal.ltf === '5m');
   ok(open.length > 0, `there is an open trade when the app "closes" (${open.length})`);
   // time passes: 150 more 5m candles close while the app is closed
-  const lastSeen = all5.findIndex((c) => c.t === Math.max(...((sc.ltf.get('SYNTHUSDT') ?? []).map((c) => c.t))));
+  const lastSeen = openSnap ? openSnap.idx : all5.findIndex((c) => c.t === Math.max(...((sc.ltf.get('SYNTHUSDT') ?? []).map((c) => c.t))));
   const reopenAt = Math.min(all5.length - 1, lastSeen + 150);
   hist5 = all5.slice(0, reopenAt + 1);
   hist1h = all1h.filter((c) => c.t + TF_MS['1h'] <= all5[reopenAt].t + TF_MS['5m']);

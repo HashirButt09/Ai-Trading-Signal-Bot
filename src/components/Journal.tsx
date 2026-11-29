@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { PROBATION, PROMOTE_MIN_TRADES, STRATEGY_LABEL, type StrategyId } from '../engine/types';
+import { ACTIVE_STRATEGIES, STRATEGY_LABEL, type StrategyId } from '../engine/types';
 import { reviewJournal } from '../lib/review';
 import type { Scanner } from '../lib/scanner';
-import { BTC_FILTER_MIN, btcFilter, computeStats, independentCount, resolved } from '../engine/journal';
+import { computeStats, independentCount, resolved } from '../engine/journal';
 import { effectiveThreshold, liveAccuracy } from '../engine/learner';
 import { computeProgress, type AgentRunLike, type VerdictType } from '../engine/progress';
 import { agentGet } from '../lib/server';
@@ -25,7 +25,7 @@ function verdictBadge(v: VerdictType): string {
 }
 
 export function Journal({ scanner }: { scanner: Scanner }) {
-  const all = scanner.history; // archive of older closed trades + live journal
+  const all = scanner.journal;
   const done = resolved(all);
   const live = done.filter((e) => !e.seed && e.status === 'ACTIVE');
   const shadow = done.filter((e) => !e.seed && e.status !== 'ACTIVE');
@@ -59,7 +59,7 @@ export function Journal({ scanner }: { scanner: Scanner }) {
     const head = 'time,symbol,side,playbook,status,outcome,entry,sl,tp,leverage,rr,rNet,pWin,seed\n';
     const rows = all
       .map((e) =>
-        [new Date(e.signal.time).toISOString(), e.signal.symbol, e.signal.side, e.signal.strategy, e.status, e.outcome, ...(e.archived ? ['', '', '', ''] : [e.signal.entry, e.signal.sl, e.signal.tp, e.signal.leverage]), e.signal.rr.toFixed(2), e.rNet.toFixed(3), e.signal.pWin?.toFixed(3) ?? '', e.seed ? 1 : 0].join(',')
+        [new Date(e.signal.time).toISOString(), e.signal.symbol, e.signal.side, e.signal.strategy, e.status, e.outcome, e.signal.entry, e.signal.sl, e.signal.tp, e.signal.leverage, e.signal.rr.toFixed(2), e.rNet.toFixed(3), e.signal.pWin?.toFixed(3) ?? '', e.seed ? 1 : 0].join(',')
       )
       .join('\n');
     const a = document.createElement('a');
@@ -207,37 +207,23 @@ export function Journal({ scanner }: { scanner: Scanner }) {
             <tr><th>Playbook</th><th>Trades</th><th>Win rate</th><th>Expectancy</th><th>State</th></tr>
           </thead>
           <tbody>
-            {(Object.keys(scanner.health) as StrategyId[]).map((k) => {
-              const h = scanner.health[k];
-              return (
-                <tr key={k}>
-                  <td>{STRATEGY_LABEL[k]}</td>
-                  <td>{h.n}</td>
-                  <td>{h.n ? pct(h.winRate, 0) : '-'}</td>
-                  <td className={h.expectancyR >= 0 ? 'up-t' : 'down-t'}>{h.n ? `${num(h.expectancyR, 2)}R` : '-'}</td>
-                  <td>
-                    {h.learning ? (
-                      <span className="badge neutral" title={`Live once ${PROMOTE_MIN_TRADES}+ independent trades average at least ${num(h.needR ?? 0, 2)}R after fees`}>LEARNING {Math.min(h.n, PROMOTE_MIN_TRADES)}/{PROMOTE_MIN_TRADES}</span>
-                    ) : h.paused ? <span className="badge down">AUTO-PAUSED</span> : PROBATION.has(k) ? <span className="badge up">LIVE (PROVEN)</span> : <span className="badge up">ACTIVE</span>}
-                  </td>
-                </tr>
-              );
-            })}
+            {(Object.keys(scanner.health) as StrategyId[])
+              .filter((k) => ACTIVE_STRATEGIES.includes(k) || scanner.health[k].n > 0)
+              .map((k) => {
+                const h = scanner.health[k];
+                return (
+                  <tr key={k}>
+                    <td>{STRATEGY_LABEL[k]}</td>
+                    <td>{h.n}</td>
+                    <td>{h.n ? pct(h.winRate, 0) : '-'}</td>
+                    <td className={h.expectancyR >= 0 ? 'up-t' : 'down-t'}>{h.n ? `${num(h.expectancyR, 2)}R` : '-'}</td>
+                    <td>{h.paused ? <span className="badge down">AUTO-PAUSED</span> : <span className="badge up">ACTIVE</span>}</td>
+                  </tr>
+                );
+              })}
           </tbody>
         </table></div>
-        <div className="muted small">A playbook pauses automatically when its rolling expectancy turns clearly negative; it keeps being tracked and resumes if it recovers.
-          {' '}<b>LEARNING</b> playbooks are new: every setup is tracked silently and the AI learns from it, and they start sending you signals by themselves once {PROMOTE_MIN_TRADES}+ independent trades are clearly profitable after fees (you get a notification). They go back to learning if results fade.</div>
-        {(() => {
-          const b = btcFilter(all, scanner.settings);
-          return (
-            <div className="muted small" style={{ marginTop: 6 }}>
-              <b>BTC direction filter:</b>{' '}
-              {b.active
-                ? <>on. Altcoin trades against BTC's {scanner.settings.htf} trend averaged {num(b.avgAgainst, 2)}R vs {num(b.avgOther, 2)}R for the rest, so they are now blocked (still tracked).</>
-                : <>learning ({Math.min(b.nAgainst, BTC_FILTER_MIN)}/{BTC_FILTER_MIN} trades against BTC's trend{b.nAgainst ? `, ${num(b.avgAgainst, 2)}R vs ${num(b.avgOther, 2)}R for the rest` : ''}). It switches on by itself only if those trades do clearly worse.</>}
-            </div>
-          );
-        })()}
+        <div className="muted small">A playbook pauses automatically when its rolling expectancy turns clearly negative; it keeps being tracked and resumes if it recovers.</div>
       </div>
 
       <div className="card">
@@ -253,14 +239,14 @@ export function Journal({ scanner }: { scanner: Scanner }) {
       </div>
 
       <div className="card">
-        <div className="label">Journal ({scanner.journal.length} recent{all.length > scanner.journal.length ? ` · ${all.length - scanner.journal.length} older closed trades kept in the learning archive` : ''})</div>
+        <div className="label">Journal ({all.length})</div>
         <div className="scroll">
           <div className="tablewrap"><table>
             <thead>
               <tr><th>Time</th><th>Pair</th><th>Side</th><th>Playbook</th><th>Entry</th><th>Lev</th><th>Result</th><th>R</th><th>Shown</th></tr>
             </thead>
             <tbody>
-              {[...scanner.journal].reverse().slice(0, 200).map((e) => (
+              {[...all].reverse().slice(0, 200).map((e) => (
                 <tr key={e.signal.id}>
                   <td>{localTime(e.signal.time)}</td>
                   <td>{e.signal.symbol}</td>
@@ -273,7 +259,7 @@ export function Journal({ scanner }: { scanner: Scanner }) {
                   <td className="muted small">{e.seed ? 'backtest' : e.status.toLowerCase()}</td>
                 </tr>
               ))}
-              {scanner.journal.length === 0 && <tr><td colSpan={9} className="muted">No signals yet. The scanner only fires on closed candles when a playbook’s full conditions are met.</td></tr>}
+              {all.length === 0 && <tr><td colSpan={9} className="muted">No signals yet. The scanner only fires on closed candles when a playbook’s full conditions are met.</td></tr>}
             </tbody>
           </table></div>
         </div>

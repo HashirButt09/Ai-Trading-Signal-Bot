@@ -1,6 +1,5 @@
 import type { JournalEntry, Settings } from '../engine/types';
 import type { MetaModel } from '../engine/meta';
-import type { Rec } from '../engine/archive';
 
 export interface ServerStatus {
   ver: number;
@@ -26,10 +25,6 @@ export interface StateResponse {
   settings?: Settings;
   journal?: JournalEntry[];
   model?: MetaModel | null;
-  archive?: Rec[]; // compact closed trades (weeks of history); only sent when it changed
-  av?: number; // archive version
-  took?: Record<string, [number, number]>;
-  universe?: import('../engine/universe').Universe | null; // the automatic coin list // your "I took it" (1) / "Skipped" (0) marks by signal id
 }
 
 export class ServerError extends Error {
@@ -56,10 +51,9 @@ async function call<T>(path: string, passcode: string, init?: { method?: string;
   return j as T;
 }
 
-export const getState = (passcode: string, ver?: number, profile?: string, av?: number) => {
+export const getState = (passcode: string, ver?: number, profile?: string) => {
   const q = new URLSearchParams();
   if (ver !== undefined && ver >= 0) q.set('ver', String(ver));
-  if (av !== undefined && av >= 0) q.set('av', String(av));
   if (profile && profile !== 'main') q.set('profile', profile);
   const qs = q.toString();
   return call<StateResponse>(`/api/state${qs ? `?${qs}` : ''}`, passcode);
@@ -77,7 +71,7 @@ export function serverSettings(s: Settings): Partial<Settings> {
   return rest;
 }
 export const agentGet = (passcode: string, profile = 'main') => call<any>(`/api/agent${profile !== 'main' ? `?profile=${encodeURIComponent(profile)}` : ''}`, passcode);
-export const agentPost = (passcode: string, action: 'run' | 'undo' | 'resume' | 'invent' | 'replay', profile = 'main') => call<any>('/api/agent', passcode, { method: 'POST', body: { action, profile } });
+export const agentPost = (passcode: string, action: 'run' | 'undo' | 'resume', profile = 'main') => call<any>('/api/agent', passcode, { method: 'POST', body: { action, profile } });
 
 // null and missing fields are the same thing (the server stores "not tuned yet" as null)
 const stable = (v: unknown): unknown =>

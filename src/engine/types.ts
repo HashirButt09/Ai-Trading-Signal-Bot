@@ -1,4 +1,5 @@
-import type { GenSpec } from './inventor.js';
+import { CHART_TIMEFRAMES, DEFAULT_HTF } from './time.js';
+
 export interface Candle {
   t: number; // open time (ms)
   o: number;
@@ -6,7 +7,6 @@ export interface Candle {
   l: number;
   c: number;
   v: number;
-  tb?: number; // taker buy volume (Binance kline field 9): the part of the volume that was aggressive buying
 }
 
 export type Regime = 'TREND_BULL' | 'TREND_BEAR' | 'RANGE' | 'CHOP';
@@ -22,26 +22,7 @@ export type StrategyId =
   | 'CHART_WEDGE'
   | 'CHART_FLAG'
   | 'CHART_CUP_HANDLE'
-  | 'BREAK_RETEST'
-  | 'VWAP_RECLAIM'
-  | 'ORDER_BLOCK'
-  | 'BB_SQUEEZE'
-  | 'DAY_SWEEP'
-  | 'FUNDING_FADE'
-  | 'RSI_DIVERGENCE'
-  | 'SESSION_ORB'
-  | 'DONCHIAN_BREAKOUT'
-  | 'EMA200_BOUNCE'
-  | 'SMC_CHOCH_FVG'
-  | 'CIPHER_B'
-  | 'XABC_FIB'
-  // strategies invented by the bot (Gemini / mutations), rule sets stored in settings.gen
-  | 'GEN_1'
-  | 'GEN_2'
-  | 'GEN_3'
-  | 'GEN_4'
-  | 'GEN_5'
-  | 'GEN_6';
+  | 'EMA9_VWAP_CONFLUENCE';
 
 export const STRATEGY_LABEL: Record<StrategyId, string> = {
   TREND_FVG_RETEST: 'Trend FVG Retest',
@@ -54,129 +35,26 @@ export const STRATEGY_LABEL: Record<StrategyId, string> = {
   CHART_WEDGE: 'Wedge Breakout',
   CHART_FLAG: 'Flag Breakout',
   CHART_CUP_HANDLE: 'Cup & Handle',
-  BREAK_RETEST: 'Break & Retest',
-  VWAP_RECLAIM: 'VWAP Reclaim / Reject',
-  ORDER_BLOCK: 'Order Block Retest',
-  BB_SQUEEZE: 'Bollinger Squeeze Breakout',
-  DAY_SWEEP: 'Previous Day High/Low Sweep',
-  FUNDING_FADE: 'Funding & Open Interest Fade',
-  RSI_DIVERGENCE: 'RSI Divergence at Range Edge',
-  SESSION_ORB: 'Session Opening Range Breakout',
-  DONCHIAN_BREAKOUT: 'Donchian Trend Breakout',
-  EMA200_BOUNCE: 'EMA 200 Trend Bounce',
-  SMC_CHOCH_FVG: 'SMC CHoCH + FVG Retest',
-  CIPHER_B: 'Cipher B Dot + Divergence',
-  XABC_FIB: 'XABC Fibonacci (Trend Fib)',
-  GEN_1: 'AI idea 1',
-  GEN_2: 'AI idea 2',
-  GEN_3: 'AI idea 3',
-  GEN_4: 'AI idea 4',
-  GEN_5: 'AI idea 5',
-  GEN_6: 'AI idea 6'
+  EMA9_VWAP_CONFLUENCE: 'EMA9 VWAP Confluence'
 };
 export const ALL_STRATEGIES = Object.keys(STRATEGY_LABEL) as StrategyId[];
+export const ACTIVE_STRATEGIES: StrategyId[] = ['EMA9_VWAP_CONFLUENCE'];
 
-/**
- * Strategies on probation ("learning mode"): every setup is tracked silently and learned from, and a
- * strategy only sends you signals while its own results have proven it (see journal.ts playbookHealth).
- */
-export const PROBATION: ReadonlySet<StrategyId> = new Set<StrategyId>([
-  'BREAK_RETEST', 'VWAP_RECLAIM', 'ORDER_BLOCK', 'BB_SQUEEZE',
-  'DAY_SWEEP', 'FUNDING_FADE', 'RSI_DIVERGENCE', 'SESSION_ORB', 'DONCHIAN_BREAKOUT', 'EMA200_BOUNCE',
-  'SMC_CHOCH_FVG', 'CIPHER_B', 'XABC_FIB',
-  'GEN_1', 'GEN_2', 'GEN_3', 'GEN_4', 'GEN_5', 'GEN_6'
-]);
-
-/**
- * Extra context the AI filter learns from (append-only: new entries go at the end, never in between).
- * Agreement values are +1 when the reading supports the trade's direction, -1 when it is against it.
- */
-export const EXTRA_KEYS = [
-  'wt2', 'cipherAgree', 'rsiMfiAgree', // VuManChu Cipher B
-  'smcAgree', 'chochAgree', 'structPos', 'inFvgAgree', // SMC structures and FVG
-  'xabcAgree', 'xabcPos', // TraderDemircan trend Fibonacci / XABC
-  'cvdAgree', 'cvdDivAgree', // order flow
-  'pwhDist', 'pwlDist', 'pocDist', 'inValue', 'roomR', // big levels and volume profile
-  'g_major', 'g_l1', 'g_l2', 'g_meme', 'g_ai', 'g_defi', 'g_other', // coin group
-  'weekend', 'dowSin', 'dowCos', 'monthEnd', 'fundingSoon', // calendar
-  'liq', // 24h traded value (log10 of USDT)
-  'chase', // how far price already ran in the trade direction over the last 3 candles (ATR): high = chasing
-  'confluence', // how many independent readings agree with the trade (0-10)
-  'htf4Agree' // the bigger trend (4x the regime timeframe): +1 agrees, -1 against, 0 flat
-] as const;
-export type ExtraKey = (typeof EXTRA_KEYS)[number];
-
-/**
- * Exit lab: every setup is followed with four exit plans at once, so each playbook can switch to the one
- * that proves best on its own trades.
- *  A = the playbook's own target (the original rule)   B = fixed 2R target
- *  C = the next swing level on the chart (1.2R - 4R)    D = stop to break-even at +1R, then 2R
- */
-export type ExitPlanId = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
-export const EXIT_PLANS: ExitPlanId[] = ['A', 'B', 'C', 'D', 'E', 'F'];
-export const EXIT_LABEL: Record<ExitPlanId, string> = {
-  A: 'Playbook target',
-  B: 'Fixed 2R',
-  C: 'Next swing level',
-  D: 'Break-even at +1R, then 2R',
-  E: 'Time stop: out if not +0.5R in 12 candles',
-  F: 'Half off at 1R, trail the rest'
-};
-export interface PlanLevels {
-  tp: number;
-  beAtR?: number; // move the stop to break-even (after costs) once price has gone this many R in favour
-  timeBars?: number; // time stop: close after this many candles ...
-  timeMinR?: number; // ... unless price has been at least this many R in favour
-  partialAtR?: number; // take half off here, stop to break-even, trail the rest
-  trailR?: number; // trailing distance for the rest, in R behind the best price
+export function onlyConfluenceEnabled(): Record<StrategyId, boolean> {
+  return {
+    TREND_FVG_RETEST: false,
+    TREND_EMA_PULLBACK: false,
+    RANGE_SWEEP_RECLAIM: false,
+    CANDLE_REVERSAL: false,
+    CHART_DOUBLE: false,
+    CHART_HEAD_SHOULDERS: false,
+    CHART_TRIANGLE: false,
+    CHART_WEDGE: false,
+    CHART_FLAG: false,
+    CHART_CUP_HANDLE: false,
+    EMA9_VWAP_CONFLUENCE: true
+  };
 }
-export interface PlanState {
-  outcome: Outcome;
-  rNet: number;
-  resolvedAt?: number;
-  be?: boolean; // the break-even stop is armed
-  peak?: number; // furthest move in favour so far, in R
-  part?: number; // R already banked by a partial exit (as share of the whole position)
-}
-
-/**
- * Entry lab: every setup is also followed with the other way in. A market entry fills at the close of
- * the signal candle; a limit entry waits for a pullback of LIMIT_PULLBACK_R towards the stop, for
- * LIMIT_BARS candles, as a maker order. Missed limit trades count as 0R.
- */
-export type EntryMode = 'MARKET' | 'LIMIT';
-
-/**
- * Stop lab: every setup is also followed with its stop 1.5x and 2x as far from the entry (same target,
- * position sized down so the $ loss at the stop stays the same). Shows how often tight stops get
- * "hunted" (stopped out, then price goes on to the target) and switches a playbook to a wider stop when
- * that clearly pays after fees.
- */
-export type StopWidth = 'W10' | 'W15' | 'W20';
-export const STOP_WIDTHS: StopWidth[] = ['W10', 'W15', 'W20'];
-export const STOP_MULT: Record<StopWidth, number> = { W10: 1, W15: 1.5, W20: 2 };
-export const STOP_LABEL: Record<StopWidth, string> = { W10: "Strategy's own stop", W15: 'Stop 1.5x as far', W20: 'Stop 2x as far' };
-export const LIMIT_PULLBACK_R = 0.3;
-export const LIMIT_BARS = 3;
-export interface EntryAlt {
-  mode: EntryMode; // the way in this record follows (the one the trade itself does NOT use)
-  price: number;
-  until?: number; // limit only: open time of the last candle it may fill on
-  filled?: number; // candle time it filled
-  outcome: Outcome; // EXPIRED with rNet 0 and no fill = missed
-  rNet: number;
-  resolvedAt?: number;
-}
-
-/** live market context the server adds to each setup (0 / missing when unknown) */
-export interface MarketCtx {
-  funding?: number; // current funding rate (fraction per 8h, e.g. 0.0001 = 0.01%)
-  oiChg?: number; // open interest change over the last hour (fraction)
-  qv24?: number; // traded value over the last 24 hours (USDT)
-  price?: number; // last traded price when the scan started (to catch signals that arrive too late)
-}
-/** trades a learning strategy needs before it can go live */
-export const PROMOTE_MIN_TRADES = 40;
 
 export interface Features {
   atrPct: number; // ATR / price (fraction)
@@ -186,13 +64,6 @@ export interface Features {
   slPct: number; // stop distance (fraction)
   hour: number; // UTC hour 0-23
   trendAligned: number; // 1 if with HTF trend, 0 if range/counter
-  btcAlign?: number; // +1 trade agrees with BTC's regime trend, -1 against it, 0 BTC ranging / unknown / BTC itself
-  funding?: number; // funding rate at the signal, in basis points per 8h
-  oiChg?: number; // open interest change over the last hour, in %
-  btcVol?: number; // BTC's ATR on the regime timeframe, in % of price
-  pdhDist?: number; // distance up to the previous UTC day's high, in ATR (negative = above it)
-  pdlDist?: number; // distance down to the previous UTC day's low, in ATR (negative = below it)
-  extra?: number[]; // values in EXTRA_KEYS order
 }
 
 /** Rule thresholds the AI agent may tune (inside hard bounds). Defaults = the original fixed rules. */
@@ -204,6 +75,219 @@ export interface Tune {
 }
 export const DEFAULT_TUNE: Tune = { regimeAdx: 22, fvgMaxPos: 0.65, emaVolMin: 0.8, sweepWickMin: 0.35 };
 
+/** Settings for the exclusive EMA9 VWAP Confluence - Fixed $ Risk & Reward strategy */
+export interface PineConfig {
+  riskUsd: number;
+  rewardUsd: number;
+  accountBalance: number;
+  maxLeverage: number;
+  contractMultiplier: number;
+  quoteToUsd: number;
+  quantityStep: number;
+  rsiLength: number;
+  rsiBuyLevel: number;
+  rsiSellLevel: number;
+  stochRsiLength: number;
+  stochSmoothK: number;
+  stochSmoothD: number;
+  atrLength: number;
+  atrMultiplier: number;
+  atrMaLength: number;
+  useAtrFilter: boolean;
+  cciLength: number;
+  cciLevel: number;
+  kdjLength: number;
+  kdjSmoothK: number;
+  kdjSmoothD: number;
+  adxLength: number;
+  adxSmoothing: number;
+  adxThreshold: number;
+  emaLength: number;
+  emaSlopeBars: number;
+  confirmationBars: number;
+  useEmaExit: boolean;
+  requireHtfTrend: boolean;
+}
+
+export const DEFAULT_PINE_CONFIG: PineConfig = {
+  riskUsd: 1.7,
+  rewardUsd: 2.5,
+  accountBalance: 100,
+  maxLeverage: 10,
+  contractMultiplier: 1,
+  quoteToUsd: 1,
+  quantityStep: 0.001,
+  rsiLength: 14,
+  rsiBuyLevel: 55,
+  rsiSellLevel: 45,
+  stochRsiLength: 14,
+  stochSmoothK: 3,
+  stochSmoothD: 3,
+  atrLength: 14,
+  atrMultiplier: 1.5,
+  atrMaLength: 20,
+  useAtrFilter: false,
+  cciLength: 20,
+  cciLevel: 50,
+  kdjLength: 9,
+  kdjSmoothK: 3,
+  kdjSmoothD: 3,
+  adxLength: 14,
+  adxSmoothing: 14,
+  adxThreshold: 20,
+  emaLength: 9,
+  emaSlopeBars: 1,
+  confirmationBars: 2,
+  useEmaExit: false,
+  requireHtfTrend: false
+};
+
+export const OPTIMAL_PINE_BY_TF: Record<string, { pine: Partial<PineConfig>; summary: string }> = {
+  '3m': {
+    pine: {
+      rewardUsd: 3.4,
+      atrMultiplier: 4,
+      adxThreshold: 25,
+      cciLevel: 50,
+      rsiBuyLevel: 55,
+      rsiSellLevel: 45,
+      confirmationBars: 2,
+      useAtrFilter: true,
+      useEmaExit: false,
+      requireHtfTrend: false
+    },
+    summary: '321 trades (30 pairs): 44.2% win, PF 1.13, +$42.02 net'
+  },
+  '5m': {
+    pine: {
+      rewardUsd: 2.5,
+      atrMultiplier: 4,
+      adxThreshold: 16,
+      cciLevel: 30,
+      rsiBuyLevel: 55,
+      rsiSellLevel: 45,
+      confirmationBars: 2,
+      useAtrFilter: false,
+      useEmaExit: false,
+      requireHtfTrend: true
+    },
+    summary: '182 trades (30 pairs): 52.7% win, +0.208R, PF 1.42, +$64.95 net'
+  },
+  '15m': {
+    pine: {
+      rewardUsd: 1.5,
+      atrMultiplier: 3,
+      adxThreshold: 20,
+      cciLevel: 30,
+      rsiBuyLevel: 55,
+      rsiSellLevel: 45,
+      confirmationBars: 0,
+      useAtrFilter: true,
+      useEmaExit: false,
+      requireHtfTrend: false
+    },
+    summary: '401 trades (30 pairs): 63.3% win, +0.123R, PF 1.32, +$81.97 net'
+  },
+  '1h': {
+    pine: {
+      rewardUsd: 3.4,
+      atrMultiplier: 4,
+      adxThreshold: 16,
+      cciLevel: 80,
+      rsiBuyLevel: 53,
+      rsiSellLevel: 47,
+      confirmationBars: 1,
+      useAtrFilter: true,
+      useEmaExit: false,
+      requireHtfTrend: true
+    },
+    summary: '196 trades (30 pairs): 53.6% win, +0.507R, PF 2.11, +$167.82 net'
+  },
+  '4h': {
+    pine: {
+      rewardUsd: 1.5,
+      atrMultiplier: 3.5,
+      adxThreshold: 20,
+      cciLevel: 30,
+      rsiBuyLevel: 53,
+      rsiSellLevel: 47,
+      confirmationBars: 0,
+      useAtrFilter: true,
+      useEmaExit: false,
+      requireHtfTrend: false
+    },
+    summary: '70 trades (30 pairs): 72.9% win, +0.340R, PF 2.23, +$40.32 net'
+  }
+};
+
+export function optimalPineFor(ltf: string, base: PineConfig = DEFAULT_PINE_CONFIG): PineConfig {
+  const patch = OPTIMAL_PINE_BY_TF[ltf]?.pine;
+  return cleanPineConfig(patch ? { ...base, ...patch } : base);
+}
+
+export function cleanPineConfig(raw?: Partial<PineConfig> | null): PineConfig {
+  const d = DEFAULT_PINE_CONFIG;
+  const r = raw ?? {};
+  const num = (v: unknown, def: number, min: number, max = Infinity) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : def;
+  const int = (v: unknown, def: number, min: number, max = 500) => Math.round(num(v, def, min, max));
+  return {
+    riskUsd: num(r.riskUsd, d.riskUsd, 0.01),
+    rewardUsd: num(r.rewardUsd, d.rewardUsd, 0.01),
+    accountBalance: num(r.accountBalance, d.accountBalance, 1),
+    maxLeverage: num(r.maxLeverage, d.maxLeverage, 1, 125),
+    contractMultiplier: num(r.contractMultiplier, d.contractMultiplier, 1e-6),
+    quoteToUsd: num(r.quoteToUsd, d.quoteToUsd, 1e-6),
+    quantityStep: num(r.quantityStep, d.quantityStep, 1e-8),
+    rsiLength: int(r.rsiLength, d.rsiLength, 2),
+    rsiBuyLevel: num(r.rsiBuyLevel, d.rsiBuyLevel, 1, 99),
+    rsiSellLevel: num(r.rsiSellLevel, d.rsiSellLevel, 1, 99),
+    stochRsiLength: int(r.stochRsiLength, d.stochRsiLength, 2),
+    stochSmoothK: int(r.stochSmoothK, d.stochSmoothK, 1),
+    stochSmoothD: int(r.stochSmoothD, d.stochSmoothD, 1),
+    atrLength: int(r.atrLength, d.atrLength, 2),
+    atrMultiplier: num(r.atrMultiplier, d.atrMultiplier, 0.5, 20),
+    atrMaLength: int(r.atrMaLength, d.atrMaLength, 2),
+    useAtrFilter: typeof r.useAtrFilter === 'boolean' ? r.useAtrFilter : d.useAtrFilter,
+    cciLength: int(r.cciLength, d.cciLength, 2),
+    cciLevel: num(r.cciLevel, d.cciLevel, 0, 300),
+    kdjLength: int(r.kdjLength, d.kdjLength, 2),
+    kdjSmoothK: int(r.kdjSmoothK, d.kdjSmoothK, 1),
+    kdjSmoothD: int(r.kdjSmoothD, d.kdjSmoothD, 1),
+    adxLength: int(r.adxLength, d.adxLength, 2),
+    adxSmoothing: int(r.adxSmoothing, d.adxSmoothing, 2),
+    adxThreshold: num(r.adxThreshold, d.adxThreshold, 1, 80),
+    emaLength: int(r.emaLength, d.emaLength, 2),
+    emaSlopeBars: int(r.emaSlopeBars, d.emaSlopeBars, 1, 20),
+    confirmationBars: int(r.confirmationBars, d.confirmationBars, 0, 10),
+    useEmaExit: typeof r.useEmaExit === 'boolean' ? r.useEmaExit : d.useEmaExit,
+    requireHtfTrend: typeof r.requireHtfTrend === 'boolean' ? r.requireHtfTrend : d.requireHtfTrend
+  };
+}
+
+export function defaultProfiles(mainLtf = '5m'): ProfileCfg[] {
+  return CHART_TIMEFRAMES.filter((tf) => tf !== mainLtf).map((tf) => {
+    const patch = OPTIMAL_PINE_BY_TF[tf]?.pine;
+    const reward = patch?.rewardUsd ?? DEFAULT_PINE_CONFIG.rewardUsd;
+    return {
+      id: tf,
+      ltf: tf,
+      htf: DEFAULT_HTF[tf] ?? '4h',
+      enabled: true,
+      tuned: patch
+        ? {
+            tpR: +(reward / DEFAULT_PINE_CONFIG.riskUsd).toFixed(4),
+            minSlPct: 0.0015,
+            metaThreshold: 0.5,
+            tune: { ...DEFAULT_TUNE },
+            enabled: onlyConfluenceEnabled(),
+            pine: { ...patch }
+          }
+        : null
+    };
+  });
+}
+
 /** values the daily agent tunes; a second timeframe profile keeps its own copy once the agent tunes it */
 export interface TunedParams {
   tpR: number;
@@ -211,6 +295,7 @@ export interface TunedParams {
   metaThreshold: number;
   tune: Tune;
   enabled: Record<StrategyId, boolean>;
+  pine?: Partial<PineConfig>;
 }
 
 /**
@@ -230,14 +315,8 @@ export interface Settings {
   marginUsd: number; // margin per trade
   maxLeverage: number;
   minSlPct: number; // reject stops tighter than this (fraction)
-  minSlFloor: number;
-  autoCoins: boolean; // scan every liquid Binance USDT perpetual automatically (new listings included)
-  autoCoinsMax: number; // at most this many coins (the scanner sizes itself below this)
-  autoCoinsMinVolM: number; // minimum 24h traded value, in million USDT
-  gen?: GenSpec[]; // strategies the bot invented itself (rule sets, see inventor.ts) // your floor for the minimum stop distance (fraction, 0 = off); the agent's tuning can never go below it
   takerFee: number; // per side (fraction)
   slippage: number; // round trip (fraction)
-  makerFee: number; // per side for limit (maker) orders (fraction)
   tpR: number; // take-profit in R for trend plays
   ltf: string;
   htf: string;
@@ -264,12 +343,8 @@ export interface Settings {
   ignoreFrom: number; // ignore trades that were open or resolved inside [ignoreFrom, ignoreTo] (0 = off)
   ignoreTo: number;
   profiles: ProfileCfg[]; // extra timeframe bots beside the main one
-  dailyLossLimitR: number; // no new signals for the rest of the UTC day after the shown signals lost this many R (0 = off)
-  maxPerGroup: number; // open signals at once per coin group (majors, memes, AI, ...; 0 = no limit)
-  equityCurveFilter: boolean;
-  maxSameSide: number; // signals in the same direction (all coins) opened within the last 6 candles (0 = no limit)
-  profitOnly: boolean; // only send strategies whose recent results are profitable; they come back by themselves
-  trendOnly: boolean; // no trades against a trending higher timeframe unless the strategy proved it can // cool a playbook off while its last 10 results average below -0.5R
+  pine: PineConfig; // exclusive EMA9 VWAP Confluence strategy settings
+  settingsVersion?: number;
   editedAt: number; // when settings were last changed on this device (newer side wins when syncing)
 }
 
@@ -298,17 +373,29 @@ export function migrateSettings<T extends Partial<Settings>>(s: T): T {
   if (out.ignoreBefore === BUG_DEPLOY_TIME) out.ignoreBefore = 0;
   if (typeof out.ignoreFrom !== 'number') out.ignoreFrom = BUG_WINDOW_FROM;
   if (typeof out.ignoreTo !== 'number') out.ignoreTo = BUG_WINDOW_TO;
+  const hadPine = !!out.pine;
+  const ltf = typeof out.ltf === 'string' ? out.ltf : '5m';
+  if (!out.settingsVersion && !hadPine) {
+    out.pine = optimalPineFor(ltf);
+    if (!Array.isArray(out.profiles)) out.profiles = defaultProfiles(ltf);
+  } else {
+    out.pine = cleanPineConfig(out.pine);
+  }
+  out.settingsVersion = 2;
+  // Bot runs exclusively on the single EMA9 VWAP Confluence strategy
+  out.enabled = onlyConfluenceEnabled();
+  if (!hadPine) {
+    out.maxLossUsd = out.pine.riskUsd;
+    out.marginUsd = out.pine.accountBalance;
+    out.maxLeverage = out.pine.maxLeverage;
+    if (typeof out.tpR !== 'number') out.tpR = +(out.pine.rewardUsd / out.pine.riskUsd).toFixed(4);
+  }
   return out;
 }
 
 /** true when a journal entry must not be used for learning, health, the agent or progress */
 export function isIgnored(e: JournalEntry, s?: Partial<Settings> | null): boolean {
   const end = e.resolvedAt ?? e.signal.time;
-  // an invented strategy's slot may have held an older idea: only results of the current one count
-  if (e.signal.strategy.startsWith('GEN_')) {
-    const g = s?.gen?.find((x) => x.id === e.signal.strategy);
-    if (!g || e.signal.time < g.since) return true;
-  }
   if (end < parseIgnoreBefore(s?.ignoreBefore)) return true;
   const from = s?.ignoreFrom ?? BUG_WINDOW_FROM;
   const to = s?.ignoreTo ?? BUG_WINDOW_TO;
@@ -326,7 +413,8 @@ export const SYMBOL_ALIASES: Record<string, string> = {
   CATUSDT: '1000CATUSDT',
   XECUSDT: '1000XECUSDT',
   MOGUSDT: '1000000MOGUSDT',
-  BOBUSDT: '1000000BOBUSDT'
+  BOBUSDT: '1000000BOBUSDT',
+  FTMUSDT: 'SUSDT'
 };
 
 export function normalizeSymbol(sym: string): string {
@@ -337,59 +425,24 @@ export function normalizeSymbol(sym: string): string {
 export const DEFAULT_WATCHLIST = [
   'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'POLUSDT', 'LINKUSDT',
   'ADAUSDT', 'AVAXUSDT', 'SUIUSDT', 'NEARUSDT', 'APTUSDT', '1000PEPEUSDT', '1000SHIBUSDT', 'ARBUSDT',
-  'OPUSDT', 'TIAUSDT', 'INJUSDT', 'RENDERUSDT', 'FETUSDT', 'FTMUSDT', 'WIFUSDT', 'AAVEUSDT',
+  'OPUSDT', 'TIAUSDT', 'INJUSDT', 'RENDERUSDT', 'FETUSDT', 'SUSDT', 'WIFUSDT', 'AAVEUSDT',
   'UNIUSDT', 'LTCUSDT', 'BCHUSDT', 'DOTUSDT', 'FILUSDT', 'ATOMUSDT'
 ];
 
 export const DEFAULT_SETTINGS: Settings = {
-  maxLossUsd: 2,
-  marginUsd: 10,
-  maxLeverage: 50,
+  maxLossUsd: 1.7,
+  marginUsd: 100,
+  maxLeverage: 10,
   maxOpenTrades: 2,
   maxNewPerCandle: 1,
   minSlPct: 0.0015,
-  minSlFloor: 0,
-  autoCoins: true,
-  autoCoinsMax: 100,
-  autoCoinsMinVolM: 20,
   takerFee: 0.0004,
   slippage: 0.0005,
-  makerFee: 0.0002,
-  tpR: 1.5,
+  tpR: +(2.5 / 1.7).toFixed(4),
   ltf: '5m',
   htf: '1h',
   watchlist: [...DEFAULT_WATCHLIST],
-  enabled: {
-    TREND_FVG_RETEST: true,
-    TREND_EMA_PULLBACK: true,
-    RANGE_SWEEP_RECLAIM: true,
-    CANDLE_REVERSAL: true,
-    CHART_DOUBLE: true,
-    CHART_HEAD_SHOULDERS: true,
-    CHART_TRIANGLE: true,
-    CHART_WEDGE: true,
-    CHART_FLAG: true,
-    CHART_CUP_HANDLE: true,
-    BREAK_RETEST: true,
-    VWAP_RECLAIM: true,
-    ORDER_BLOCK: true,
-    BB_SQUEEZE: true,
-    DAY_SWEEP: true,
-    FUNDING_FADE: true,
-    RSI_DIVERGENCE: true,
-    SESSION_ORB: true,
-    DONCHIAN_BREAKOUT: true,
-    EMA200_BOUNCE: true,
-    SMC_CHOCH_FVG: true,
-    CIPHER_B: true,
-    XABC_FIB: true,
-    GEN_1: true,
-    GEN_2: true,
-    GEN_3: true,
-    GEN_4: true,
-    GEN_5: true,
-    GEN_6: true
-  },
+  enabled: onlyConfluenceEnabled(),
   metaThreshold: 0.5,
   metaMinSamples: 40,
   pauseMinTrades: 25,
@@ -408,13 +461,9 @@ export const DEFAULT_SETTINGS: Settings = {
   ignoreBefore: 0,
   ignoreFrom: BUG_WINDOW_FROM,
   ignoreTo: BUG_WINDOW_TO,
-  profiles: [{ id: '15m', ltf: '15m', htf: '4h', enabled: true }],
-  dailyLossLimitR: 3,
-  maxPerGroup: 2,
-  equityCurveFilter: true,
-  maxSameSide: 2,
-  profitOnly: true,
-  trendOnly: true,
+  profiles: defaultProfiles('5m'),
+  pine: optimalPineFor('5m'),
+  settingsVersion: 2,
   editedAt: 0
 };
 
@@ -447,6 +496,10 @@ export interface Signal {
   margin: number;
   notional: number;
   estLossUsd: number;
+  qty?: number;
+  plannedRiskUsd?: number;
+  rewardUsd?: number;
+  crossTime?: number;
   scenario: string;
   features: Features;
   zone?: { top: number; bottom: number };
@@ -455,14 +508,6 @@ export interface Signal {
   pattern?: string; // the pattern this trade is built on (candlestick or chart pattern id, = Learn page id)
   patternTf?: string; // timeframe the pattern was read on
   drawing?: { lines: [number, number, number, number][]; labels: { t: number; p: number; text: string }[] };
-  plans?: Record<ExitPlanId, PlanLevels>; // the four exit plans the exit lab follows
-  exitPlan?: ExitPlanId; // which plan this trade actually uses (A unless another one proved better)
-  beAtR?: number; // break-even rule of the plan in use
-  entryMode?: EntryMode; // LIMIT = wait for the pullback price below (above) the close
-  limit?: { price: number; bars: number }; // the limit price the entry lab tests for this setup
-  marketEntry?: number; // limit-mode trades: the close at the signal (the market entry)
-  stopWidth?: StopWidth; // the trade uses a wider stop picked by the stop lab
-  baseSl?: number; // the strategy's own stop, before widening
 }
 
 export type EntryStatus = 'ACTIVE' | 'FILTERED' | 'PAUSED';
@@ -479,15 +524,4 @@ export interface JournalEntry {
   lastT?: number; // open time of the last candle already applied to this entry
   mfeR?: number; // furthest move in favour, in R (max favourable excursion)
   maeR?: number; // furthest move against, in R (max adverse excursion)
-  exits?: Partial<Record<ExitPlanId, PlanState>>; // exit lab: how each plan did on this setup
-  labBars?: number; // candles the exit lab has followed this setup
-  archived?: boolean; // rebuilt from the compact learning archive (no write-up or chart levels)
-  filterBits?: { pass: number; known: number }; // filter-lab results kept in the digest (bit i = FILTERS[i])
-  be?: boolean; // the trade's own break-even stop is armed
-  peak?: number; // the trade's furthest move in favour (R), for its time stop / trail
-  part?: number; // R banked by the trade's own partial exit
-  filledAt?: number; // limit-mode trades: candle the limit order filled on
-  missed?: boolean; // limit-mode trade whose order never filled (counted as 0R)
-  entryAlt?: EntryAlt; // entry lab: the other way in
-  stops?: Partial<Record<StopWidth, PlanState>>; // stop lab: the strategy's own stop, 1.5x and 2x as far (playbook target, same $ risk)
 }

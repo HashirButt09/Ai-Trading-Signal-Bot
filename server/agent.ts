@@ -15,7 +15,20 @@
  *  7. Plateau: if 5 runs in a row find nothing better, or 2 adopted changes in a row did not raise
  *     live accuracy, the agent pauses itself and notifies you. "Resume" (or Run now) restarts it.
  */
-import { ALL_STRATEGIES, DEFAULT_TUNE, STRATEGY_LABEL, isIgnored, type Candle, type JournalEntry, type Settings, type StrategyId, type Tune } from '../src/engine/types.js';
+import {
+  ACTIVE_STRATEGIES,
+  cleanPineConfig,
+  DEFAULT_TUNE,
+  onlyConfluenceEnabled,
+  STRATEGY_LABEL,
+  isIgnored,
+  type Candle,
+  type JournalEntry,
+  type PineConfig,
+  type Settings,
+  type StrategyId,
+  type Tune
+} from '../src/engine/types.js';
 import { runBacktest, type BtTrade } from '../src/engine/backtest.js';
 import { computeStats, resolved, toSamples, type Stats } from '../src/engine/journal.js';
 import { predictMeta, trainMeta } from '../src/engine/meta.js';
@@ -24,23 +37,21 @@ import { computeProgress, computeWeeklySummary } from '../src/engine/progress.js
 import type { Kv } from './kv.js';
 import { K, loadAll, PK, saveCmds } from './store.js';
 import { MAIN, profileLabel, settingsFor, withTuned } from '../src/engine/profiles.js';
-import { history } from '../src/engine/archive.js';
 import { acquireLock, releaseLock } from './scan.js';
 import { listSubs, type Sender } from './push.js';
 import type { GeminiJson } from './gemini.js';
 
 // ---------------- tunable parameters ----------------
 
-export const STRATS: StrategyId[] = ALL_STRATEGIES;
+export const STRATS: StrategyId[] = ACTIVE_STRATEGIES;
 
 export const BOUNDS = {
-  tpR: { min: 1.2, max: 3.0, step: 0.3, dp: 2, label: 'Trend target (R)' },
-  minSlPct: { min: 0.001, max: 0.006, step: 0.001, dp: 4, label: 'Min stop distance' },
   metaThreshold: { min: 0.45, max: 0.65, step: 0.04, dp: 2, label: 'AI filter threshold' },
-  'tune.regimeAdx': { min: 16, max: 32, step: 3, dp: 1, label: 'Trend ADX level' },
-  'tune.fvgMaxPos': { min: 0.5, max: 0.8, step: 0.07, dp: 2, label: 'FVG discount zone' },
-  'tune.emaVolMin': { min: 0.5, max: 1.5, step: 0.2, dp: 2, label: 'EMA pullback volume' },
-  'tune.sweepWickMin': { min: 0.2, max: 0.6, step: 0.08, dp: 2, label: 'Sweep wick size' }
+  'pine.adxThreshold': { min: 14, max: 28, step: 2, dp: 0, label: 'Minimum ADX' },
+  'pine.cciLevel': { min: 25, max: 75, step: 10, dp: 0, label: 'CCI confirmation level' },
+  'pine.confirmationBars': { min: 0, max: 4, step: 1, dp: 0, label: 'Cross confirmation window' },
+  'pine.rsiBuyLevel': { min: 50, max: 60, step: 2, dp: 0, label: 'RSI buy level' },
+  'pine.rsiSellLevel': { min: 40, max: 50, step: 2, dp: 0, label: 'RSI sell level' }
 } as const;
 export type NumKey = keyof typeof BOUNDS;
 export const NUM_KEYS = Object.keys(BOUNDS) as NumKey[];
@@ -51,6 +62,7 @@ export interface Params {
   metaThreshold: number;
   tune: Tune;
   enabled: Record<StrategyId, boolean>;
+  pine: PineConfig;
 }
 
 export const paramsOf = (s: Settings): Params => ({
@@ -58,33 +70,48 @@ export const paramsOf = (s: Settings): Params => ({
   minSlPct: s.minSlPct,
   metaThreshold: s.metaThreshold,
   tune: { ...DEFAULT_TUNE, ...(s.tune ?? {}) },
-  enabled: { ...s.enabled }
+  enabled: onlyConfluenceEnabled(),
+  pine: cleanPineConfig(s.pine)
 });
-export const applyParams = (s: Settings, p: Params): Settings => ({ ...s, tpR: p.tpR, minSlPct: p.minSlPct, metaThreshold: p.metaThreshold, tune: { ...p.tune }, enabled: { ...p.enabled } });
+export const applyParams = (s: Settings, p: Params): Settings => {
+  const basePine = cleanPineConfig(s.pine);
+  return {
+    ...s,
+    metaThreshold: p.metaThreshold,
+    enabled: onlyConfluenceEnabled(),
+    pine: cleanPineConfig({
+      ...basePine,
+      adxThreshold: p.pine.adxThreshold,
+      cciLevel: p.pine.cciLevel,
+      confirmationBars: p.pine.confirmationBars,
+      rsiBuyLevel: p.pine.rsiBuyLevel,
+      rsiSellLevel: p.pine.rsiSellLevel
+    })
+  };
+};
 
 export function getNum(p: Params, k: NumKey): number {
+  if (k.startsWith('pine.')) return (p.pine as any)[k.slice(5)];
   return k.startsWith('tune.') ? (p.tune as any)[k.slice(5)] : (p as any)[k];
 }
 function setNum(p: Params, k: NumKey, v: number): Params {
   const b = BOUNDS[k];
   const r = Math.round(Math.min(b.max, Math.max(b.min, v)) * 10 ** b.dp) / 10 ** b.dp;
+  if (k.startsWith('pine.')) return { ...p, pine: { ...p.pine, [k.slice(5)]: r } };
   return k.startsWith('tune.') ? { ...p, tune: { ...p.tune, [k.slice(5)]: r } } : { ...p, [k]: r };
 }
 
 /** Bring a proposal inside the bounds and at most 2 steps away from the current value. */
 export function clampProposal(cur: Params, changes: Record<string, unknown>): Params {
-  let p: Params = { ...cur, tune: { ...cur.tune }, enabled: { ...cur.enabled } };
+  let p: Params = { ...cur, tune: { ...cur.tune }, enabled: onlyConfluenceEnabled(), pine: { ...cur.pine } };
   for (const [k, v] of Object.entries(changes ?? {})) {
     if ((NUM_KEYS as string[]).includes(k) && typeof v === 'number' && isFinite(v)) {
       const key = k as NumKey;
       const c = getNum(cur, key);
       const lim = 2 * BOUNDS[key].step;
       p = setNum(p, key, Math.min(c + lim, Math.max(c - lim, v)));
-    } else if (k.startsWith('enabled.') && typeof v === 'boolean' && (STRATS as string[]).includes(k.slice(8))) {
-      p.enabled[k.slice(8) as StrategyId] = v;
     }
   }
-  if (!STRATS.some((x) => p.enabled[x])) p.enabled = { ...cur.enabled }; // never switch everything off
   return p;
 }
 
@@ -109,10 +136,6 @@ function localCandidates(cur: Params): Params[] {
       const p = setNum(cur, k, c + d * BOUNDS[k].step);
       if (getNum(p, k) !== c) out.push(p);
     }
-  }
-  for (const x of STRATS) {
-    const p = { ...cur, enabled: { ...cur.enabled, [x]: !cur.enabled[x] } };
-    if (STRATS.some((y) => p.enabled[y])) out.push(p);
   }
   return out;
 }
@@ -150,8 +173,7 @@ export function windows(hist: Hist) {
 
 export function evaluateParams(hist: Hist, s: Settings, w: { fitEnd: number; selEnd: number }): Eval {
   const trades: BtTrade[] = [];
-  const btc = hist.get('BTCUSDT')?.H ?? null;
-  hist.forEach(({ L, H }, sym) => trades.push(...runBacktest(sym, L, H, s, btc).trades));
+  hist.forEach(({ L, H }, sym) => trades.push(...runBacktest(sym, L, H, s).trades));
   trades.sort((a, b) => a.entry.signal.time - b.entry.signal.time);
   const fit = trades.filter((t) => t.entry.signal.time < w.fitEnd);
   let select = trades.filter((t) => t.entry.signal.time >= w.fitEnd && t.entry.signal.time < w.selEnd);
@@ -290,13 +312,11 @@ export interface AgentDeps {
   budgetMs?: number;
 }
 
-const SYSTEM = `You tune a rule-based crypto futures SIGNAL bot (it never trades by itself).
+const SYSTEM = `You tune a rule-based crypto futures SIGNAL bot running the exclusive EMA9 VWAP Confluence strategy (it never trades by itself).
 You may ONLY propose values for these keys, inside their bounds, at most 2 steps from the current value:
 ${NUM_KEYS.map((k) => `- ${k}: ${BOUNDS[k].label}, ${BOUNDS[k].min}..${BOUNDS[k].max}, step ${BOUNDS[k].step}`).join('\n')}
-- ${STRATS.map((x) => `enabled.${x}`).join(' / ')}: true|false (keep at least one on)
-Meaning: higher tune.regimeAdx = fewer, stronger trend calls. Lower tune.fvgMaxPos = FVG longs only deeper in discount.
-Higher tune.emaVolMin / tune.sweepWickMin = stricter triggers. Higher metaThreshold = the learned AI filter blocks more setups.
-You can never change risk (loss cap, margin, leverage), timeframes or pairs.
+Meaning: higher pine.adxThreshold / pine.cciLevel or stricter RSI levels filter weaker setups. Higher pine.confirmationBars widens the post-cross confirmation window. Higher metaThreshold = the learned AI filter blocks more setups.
+You can never change risk (planned loss $, take profit $, account balance, leverage), strategy selection, timeframes or pairs.
 Every proposal will be backtested on data you have NOT seen; only a proposal that improves there is used.
 Prefer small, well-reasoned changes tied to the numbers. Small samples (n<20) are weak evidence: say so.
 Reply with JSON only: {"analysis": "<=4 short sentences", "candidates": [{"changes": {"key": value}, "why": "one sentence"}]} with 1 to 3 candidates.`;
@@ -357,15 +377,12 @@ export async function runAgent(d: AgentDeps, trigger: 'cron' | 'manual' = 'cron'
   const now = (d.now ?? Date.now)();
   const started = Date.now();
   const budget = d.budgetMs ?? 40_000;
-  const days = d.days ?? 30;
   const notes: string[] = [];
   const state = await loadAgent(d.kv, profile);
-  const loaded = await loadAll(d.kv, profile, true);
-  const shared = loaded.settings;
+  const { settings: shared, journal } = await loadAll(d.kv, profile);
   // this profile's own timeframes and tuned values; risk, pairs and floors are shared
   const settings = settingsFor(shared, profile);
-  // weeks of closed trades (compact archive) plus the live journal
-  const journal = history(loaded.archive, loaded.journal, settings);
+  const days = d.days ?? (settings.ltf === '4h' ? 180 : settings.ltf === '1h' ? 90 : 30);
   const tag = profile === MAIN ? '' : profileLabel(shared, profile);
   const say = (title: string, body: string) => notify(d.kv, d.send, title, body, tag);
   const validJournal = journal.filter((e) => !isIgnored(e, settings));
@@ -453,12 +470,14 @@ export async function runAgent(d: AgentDeps, trigger: 'cron' | 'manual' = 'cron'
   const nH = Math.ceil((days * 86_400_000) / TF_MS[settings.htf]) + 120;
   const hist: Hist = new Map();
   const q = [...pairs];
+  const minL = settings.ltf === '4h' ? 200 : settings.ltf === '1h' ? 350 : 500;
+  const minH = settings.htf === '1d' ? 65 : 100;
   await Promise.all(
     [0, 1, 2, 3].map(async () => {
       for (let sym = q.shift(); sym; sym = q.shift()) {
         try {
           const [L, H] = await Promise.all([d.history(sym, settings.ltf, nL), d.history(sym, settings.htf, nH)]);
-          if (L.length > 500 && H.length > 100) hist.set(sym, { L, H });
+          if (L.length > minL && H.length > minH) hist.set(sym, { L, H });
         } catch (e: any) {
           notes.push(`${sym}: ${String(e?.message ?? e).slice(0, 100)}`);
         }
@@ -475,7 +494,8 @@ export async function runAgent(d: AgentDeps, trigger: 'cron' | 'manual' = 'cron'
   if (d.gemini) {
     const input = {
       timeframes: { execution: settings.ltf, regime: settings.htf },
-      current: Object.fromEntries([...NUM_KEYS.map((k) => [k, getNum(cur, k)]), ...STRATS.map((x) => [`enabled.${x}`, cur.enabled[x]])]),
+      strategy: 'EMA9_VWAP_CONFLUENCE',
+      current: Object.fromEntries(NUM_KEYS.map((k) => [k, getNum(cur, k)])),
       liveJournal: diagnose(validJournal, now - 30 * 86_400_000),
       backtestOfCurrent: { oldestWindow: curEval.fit, middleWindow: curEval.select, byPlaybook: curEval.perStrategy, days, pairs: [...hist.keys()] },
       recentAgentDecisions: state.runs.slice(0, 5).map((r) => ({ when: new Date(r.at).toISOString().slice(0, 10), decision: r.decision, summary: r.summary }))

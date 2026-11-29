@@ -1,4 +1,4 @@
-import type { RiskPlan, Settings } from './types.js';
+import type { PineConfig, RiskPlan, Settings } from './types.js';
 
 const fail = (reason: string, slPct = 0): RiskPlan => ({
   ok: false,
@@ -24,8 +24,7 @@ export function planRisk(entry: number, sl: number, s: Settings): RiskPlan {
   if (!(entry > 0) || !(sl > 0)) return fail('Invalid prices');
   const slPct = Math.abs(entry - sl) / entry;
   if (!(slPct > 0)) return fail('Zero stop distance');
-  const minSl = Math.max(s.minSlPct, s.minSlFloor ?? 0); // the agent tunes minSlPct, never below your floor
-  if (slPct < minSl) return fail(`Stop tighter than ${(minSl * 100).toFixed(2)}% - fees/slippage would dominate`, slPct);
+  if (slPct < s.minSlPct) return fail(`Stop tighter than ${(s.minSlPct * 100).toFixed(2)}% - fees/slippage would dominate`, slPct);
 
   const costPct = 2 * s.takerFee + s.slippage;
   const perNotional = slPct + costPct;
@@ -55,5 +54,87 @@ export function planRisk(entry: number, sl: number, s: Settings): RiskPlan {
     slPct,
     estLossUsd: notional * perNotional,
     liqPct: liq(lev)
+  };
+}
+
+export interface PineRiskPlan extends RiskPlan {
+  qty: number;
+  stopDistance: number;
+  targetDistance: number;
+  plannedRiskUsd: number;
+  rewardUsd: number;
+}
+
+/**
+ * Pine Script v6 Fixed $ Risk & Reward sizing:
+ *  stopDistance = ATR * atrMultiplier
+ *  riskBasedQty = riskUsd / (stopDistance * contractMultiplier * quoteToUsd)
+ *  maxLevQty    = (accountBalance * maxLeverage) / (entry * contractMultiplier * quoteToUsd)
+ *  qty          = floor(min(riskBasedQty, maxLevQty) / quantityStep) * quantityStep
+ *  targetDist   = rewardUsd / (qty * contractMultiplier * quoteToUsd)
+ */
+export function planPineRisk(entry: number, atrValue: number, pine: PineConfig, s: Settings): PineRiskPlan {
+  const failPine = (reason: string, slPct = 0): PineRiskPlan => ({
+    ...fail(reason, slPct),
+    qty: 0,
+    stopDistance: 0,
+    targetDistance: 0,
+    plannedRiskUsd: 0,
+    rewardUsd: 0
+  });
+  const pointValue = pine.contractMultiplier;
+  const quoteToUsd = pine.quoteToUsd;
+  if (
+    !(entry > 0) ||
+    !(atrValue > 0) ||
+    !(pointValue > 0) ||
+    !(quoteToUsd > 0) ||
+    !(pine.accountBalance > 0) ||
+    !(pine.riskUsd > 0) ||
+    !(pine.rewardUsd > 0) ||
+    !(pine.maxLeverage >= 1) ||
+    !(pine.quantityStep > 0)
+  ) {
+    return failPine('Invalid money model inputs');
+  }
+
+  const stopDistance = atrValue * pine.atrMultiplier;
+  if (!(stopDistance > 0) || stopDistance >= entry) return failPine('Invalid ATR stop distance');
+  const slPct = stopDistance / entry;
+
+  const riskPerUnitUsd = stopDistance * pointValue * quoteToUsd;
+  const riskBasedQty = riskPerUnitUsd > 0 ? pine.riskUsd / riskPerUnitUsd : NaN;
+  const maxNotionalUsd = pine.accountBalance * pine.maxLeverage;
+  const maxLevQty = maxNotionalUsd / (entry * pointValue * quoteToUsd);
+  const allowedQty = Math.min(riskBasedQty, maxLevQty);
+  if (!Number.isFinite(allowedQty) || allowedQty <= 0) return failPine('Invalid quantity', slPct);
+
+  const steps = Math.floor(allowedQty / pine.quantityStep + 1e-12);
+  const qty = +(steps * pine.quantityStep).toFixed(8);
+  if (!(qty >= pine.quantityStep && qty > 0)) return failPine(`Quantity below step (${pine.quantityStep})`, slPct);
+
+  const plannedRiskUsd = qty * stopDistance * pointValue * quoteToUsd;
+  const notional = qty * entry * pointValue * quoteToUsd;
+  const leverage = +(notional / pine.accountBalance).toFixed(2);
+  const targetDistance = pine.rewardUsd / (qty * pointValue * quoteToUsd);
+  if (!(targetDistance > 0) || !(leverage > 0)) return failPine('Invalid target distance', slPct);
+
+  const costPct = 2 * s.takerFee + s.slippage;
+  const estLossUsd = plannedRiskUsd + notional * costPct;
+  const liqPct = 1 / Math.max(1, leverage) - 0.005;
+
+  return {
+    ok: true,
+    leverage,
+    margin: +(notional / Math.max(1, leverage)).toFixed(2),
+    notional,
+    slPct,
+    estLossUsd,
+    liqPct,
+    qty,
+    stopDistance,
+    targetDistance,
+    plannedRiskUsd,
+    rewardUsd: pine.rewardUsd
   };
 }

@@ -131,6 +131,7 @@ export function lowest(src: Series, len: number): Series {
 
 export const closes = (c: Candle[]) => c.map((x) => x.c);
 export const hlc3 = (c: Candle[]) => c.map((x) => (x.h + x.l + x.c) / 3);
+export const ohlc4 = (c: Candle[]) => c.map((x) => (x.o + x.h + x.l + x.c) / 4);
 export const hl2 = (c: Candle[]) => c.map((x) => (x.h + x.l) / 2);
 
 /** true range; the first bar uses high - low (TradingView ta.tr(true)) */
@@ -149,8 +150,8 @@ export function bollinger(c: Candle[], len = 20, mult = 2) {
   return { basis, upper: basis.map((b, i) => b + mult * dev[i]), lower: basis.map((b, i) => b - mult * dev[i]) };
 }
 
-/** VWAP anchored to each UTC day (TradingView default "Session" anchor for crypto), source hlc3 */
-export function vwap(c: Candle[]) {
+/** VWAP anchored to each UTC day (TradingView default "Session" anchor for crypto). */
+export function vwap(c: Candle[], source: 'hlc3' | 'ohlc4' = 'hlc3') {
   const out = nan(c.length);
   let pv = 0;
   let vol = 0;
@@ -162,7 +163,7 @@ export function vwap(c: Candle[]) {
       pv = 0;
       vol = 0;
     }
-    const tp = (c[i].h + c[i].l + c[i].c) / 3;
+    const tp = source === 'ohlc4' ? (c[i].o + c[i].h + c[i].l + c[i].c) / 4 : (c[i].h + c[i].l + c[i].c) / 3;
     pv += tp * c[i].v;
     vol += c[i].v;
     out[i] = vol > 0 ? pv / vol : tp;
@@ -330,6 +331,13 @@ const stochRaw = (src: Series, hi: Series, lo: Series, len: number) => {
 export function stochastic(c: Candle[], kLen = 14, kSmooth = 1, dLen = 3) {
   const k = sma(stochRaw(closes(c), c.map((x) => x.h), c.map((x) => x.l), kLen), kSmooth);
   return { k, d: sma(k, dLen) };
+}
+
+/** KDJ (9, 3, 3) using SMA smoothing and J = 3*K - 2*D */
+export function kdj(c: Candle[], len = 9, smoothK = 3, smoothD = 3) {
+  const k = sma(stochRaw(closes(c), c.map((x) => x.h), c.map((x) => x.l), len), smoothK);
+  const d = sma(k, smoothD);
+  return { k, d, j: k.map((kv, i) => 3 * kv - 2 * d[i]) };
 }
 
 /** Stochastic RSI (3, 3, 14, 14) */

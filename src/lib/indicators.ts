@@ -72,6 +72,12 @@ export const INDICATORS: IndicatorDef[] = [
     calc: (c) => ({ values: ta.vwap(c) })
   },
   {
+    type: 'vwap_ohlc4', name: 'Session VWAP (ohlc4)', short: 'VWAP4', pane: 'overlay', group: 'Volume', learn: 'vwap',
+    about: 'Session VWAP using ohlc4 source, reset at 00:00 UTC (used by the EMA9 VWAP Confluence strategy).',
+    params: [], outputs: [{ key: 'vwap', label: 'VWAP', color: '#2962ff', kind: 'line', width: 2 }],
+    calc: (c) => ({ values: ta.vwap(c, 'ohlc4') })
+  },
+  {
     type: 'supertrend', name: 'Supertrend', short: 'ST', pane: 'overlay', group: 'Trend',
     about: 'ATR-based trailing line: green below price in uptrends, red above price in downtrends. A flip signals a trend change.',
     params: [P('atr', 'ATR length', 10), P('factor', 'Factor', 3, 0.1, 20, 0.1)],
@@ -154,6 +160,13 @@ export const INDICATORS: IndicatorDef[] = [
     calc: (c, p) => ({ values: ta.stochastic(c, p.k, p.smooth, p.d) })
   },
   {
+    type: 'kdj', name: 'KDJ', short: 'KDJ', pane: 'own', group: 'Momentum',
+    about: 'Stochastic with J line (3K - 2D). K > D and J > D confirm bullish momentum.',
+    params: [P('len', 'Length', 9), P('smoothK', 'Smooth K', 3), P('smoothD', 'Smooth D', 3)],
+    outputs: [{ key: 'k', label: 'K', color: '#2962ff', kind: 'line' }, { key: 'd', label: 'D', color: '#ff6d00', kind: 'line' }, { key: 'j', label: 'J', color: '#c77dff', kind: 'line' }], levels: [80, 50, 20],
+    calc: (c, p) => ({ values: ta.kdj(c, p.len, p.smoothK, p.smoothD) })
+  },
+  {
     type: 'stochrsi', name: 'Stochastic RSI', short: 'Stoch RSI', pane: 'own', group: 'Momentum', learn: 'rsi',
     about: 'Stochastic applied to RSI: a faster, more sensitive momentum oscillator.',
     params: [P('k', 'K', 3), P('d', 'D', 3), P('rsi', 'RSI length', 14), P('stoch', 'Stochastic length', 14)],
@@ -221,10 +234,10 @@ export function newIndicator(type: string, params?: Record<string, number>): Act
   };
 }
 
-/** chart starts like before: EMA 20, EMA 50 and volume */
+/** chart starts with the strategy's EMA 9, Session VWAP (ohlc4) and volume */
 export const DEFAULT_INDICATORS: ActiveIndicator[] = [
-  { ...newIndicator('ema', { len: 20 }), id: 'ema-20' },
-  { ...newIndicator('ema', { len: 50 }), id: 'ema-50', colors: { v: '#5b8def' } },
+  { ...newIndicator('ema', { len: 9 }), id: 'ema-9', colors: { v: '#ff9800' } },
+  { ...newIndicator('vwap_ohlc4'), id: 'vwap-ohlc4' },
   { ...newIndicator('volume'), id: 'volume' }
 ];
 

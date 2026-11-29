@@ -1,19 +1,11 @@
-import { parseUniverse, refreshUniverse, UNIVERSE_EVERY_MS, UNIVERSE_KEY, watchOf, type UniverseFetch } from './universe.js';
-import { DECIDE_MAX_AGE, type Decisions } from '../src/engine/decide.js';
 import type { Candle, JournalEntry, Settings, Signal } from '../src/engine/types.js';
 import { buildHtf } from '../src/engine/regime.js';
-import { buildLtf, evaluate, WARMUP } from '../src/engine/strategies.js';
-import { advanceEntry, applyExitPlan, applyLimitEntry, applyStopWidth, stopChoices, btcFilter, clusters, entryReport, exitReport, gate, isTracking, newEntry, playbookHealth, resolved, retrain } from '../src/engine/journal.js';
-import { buildDigest, decodeLite, encodeLite, splitFinished, type Lite } from '../src/engine/archive.js';
-import { blockedBy, counterTrend, counterTrendProven, gateBlock, learnFilters, profitGate, riskBlock, sameSideCount } from '../src/engine/filters.js';
-import { coinGroup } from '../src/engine/flow.js';
-import { maintain, MAINT_EVERY_MS } from './maintain.js';
-import type { EntryMode, ExitPlanId, MarketCtx, StopWidth } from '../src/engine/types.js';
-import { PROBATION, PROMOTE_MIN_TRADES, STRATEGY_LABEL, type StrategyId } from '../src/engine/types.js';
+import { buildLtf, evaluate, WARMUP, type UsedCross } from '../src/engine/strategies.js';
+import { advanceEntry, gate, playbookHealth, resolved, retrain } from '../src/engine/journal.js';
 import { TF_MS } from '../src/engine/time.js';
 import { playName } from '../src/engine/names.js';
 import type { Kv } from './kv.js';
-import { cleanSettings, finishCmds, K, loadAll, loadStatus, PK, saveCmds, type ProfileStatus, type ServerStatus } from './store.js';
+import { cleanSettings, K, loadAll, PK, saveCmds, type ProfileStatus, type ServerStatus } from './store.js';
 import { MAIN, profileList, settingsFor } from '../src/engine/profiles.js';
 import type { MetaModel } from '../src/engine/meta.js';
 import { listSubs, type PushPayload, type Sender } from './push.js';
@@ -24,15 +16,10 @@ export interface ScanDeps {
   send: Sender;
   telegram?: (token: string, chatId: string, text: string) => Promise<void>;
   now?: () => number;
-  /** live funding rate and open interest change per symbol (optional; missing = unknown) */
-  market?: (symbols: string[]) => Promise<Record<string, MarketCtx>>;
-  /** Binance's contract list + 24h volume, for the automatic coin list (optional) */
-  universe?: UniverseFetch;
 }
 
 export interface ScanReport {
   skipped?: 'locked' | 'nothing-due';
-  universe?: { size: number; symbols: number; added: string[]; removed: string[]; newListings: string[] };
   processed: string[];
   newSignals: string[];
   notified: number;
@@ -47,20 +34,26 @@ const HTF_LIMIT = 300;
 
 const fmt = (p: number) => (p >= 100 ? p.toFixed(2) : p >= 1 ? p.toFixed(4) : p.toPrecision(4));
 
-/** "LIMIT buy at X, valid 15 min" for limit-entry signals */
-export function limitText(s: Signal): string | null {
-  if (s.entryMode !== 'LIMIT') return null;
-  const mins = Math.round(((s.limit?.bars ?? 3) * (TF_MS[s.ltf] ?? 300_000)) / 60_000);
-  return `Place a LIMIT ${s.side === 'LONG' ? 'buy' : 'sell'} at ${fmt(s.entry)}, valid ${mins} min (cancel if not filled)`;
-}
-
 export function pushText(s: Signal): PushPayload {
+  const qty = s.qty !== undefined ? `Qty ${s.qty} · ` : '';
   return {
     title: `${s.side} ${s.symbol} ${s.leverage}x (${s.ltf})`,
-    body: `${playName(s)} · ${limitText(s) ?? `Entry ${fmt(s.entry)}`} · SL ${fmt(s.sl)} · TP ${fmt(s.tp)} · ${s.rr.toFixed(2)}R${s.pWin !== undefined ? ` · AI ${(s.pWin * 100).toFixed(0)}%` : ''}`,
+    body: `${playName(s)} · ${qty}Entry ${fmt(s.entry)} · SL ${fmt(s.sl)} · TP ${fmt(s.tp)} · ${s.rr.toFixed(2)}R${s.pWin !== undefined ? ` · AI ${(s.pWin * 100).toFixed(0)}%` : ''}`,
     tag: s.id,
     url: `/?signal=${encodeURIComponent(s.id)}`
   };
+}
+
+function usedCrossFor(journal: JournalEntry[], symbol: string, ltf: string): UsedCross {
+  let long: number | undefined;
+  let short: number | undefined;
+  for (const e of journal) {
+    if (e.signal.symbol !== symbol || e.signal.ltf !== ltf) continue;
+    const t = e.signal.crossTime ?? e.signal.time;
+    if (e.signal.side === 'LONG') long = long === undefined ? t : Math.max(long, t);
+    else short = short === undefined ? t : Math.max(short, t);
+  }
+  return { long, short };
 }
 
 /** a symbol is due when at least one new execution candle has closed since we last looked */
@@ -98,9 +91,7 @@ export async function releaseLock(kv: Kv, token: string) {
 export const EXTRA_PROFILE_BUDGET_MS = 25_000;
 
 interface ProfileResult {
-  journal: JournalEntry[]; // trades still being followed
-  finished: JournalEntry[]; // trades that finished in this run (moved to the closed lists and the archive)
-  digest: Lite[] | null; // updated digest (null = unchanged)
+  journal: JournalEntry[];
   model: MetaModel | null;
   cursor: Record<string, number>;
   processed: string[];
@@ -109,7 +100,6 @@ interface ProfileResult {
   retrained: boolean;
   prunedSymbols: string[];
   errorCount: number;
-  promoted: StrategyId[]; // learning-mode playbooks that just proved themselves
 }
 
 /** scan one timeframe profile: its own journal, model, health and cursors; pushes fresh signals into `fresh` */
@@ -122,10 +112,7 @@ async function scanProfile(
   cursor: Record<string, number>,
   now: number,
   fresh: Signal[],
-  errors: Record<string, string>,
-  digestIn: Lite[] = [],
-  market: Record<string, MarketCtx> = {},
-  decided: Decisions | null = null
+  errors: Record<string, string>
 ): Promise<ProfileResult> {
   let journal = journalIn;
   let model = modelIn;
@@ -136,7 +123,7 @@ async function scanProfile(
   const step = TF_MS[s.ltf];
   const due = dueSymbols(s, cursor, now);
 
-  // fetch candles (6 pairs at a time: fast, and well inside Binance's request limits)
+  // fetch candles (4 pairs at a time to stay gentle on Binance)
   const data = new Map<string, { L: Candle[]; H: Candle[] }>();
   const queue = [...due];
   const invalidSymbols: string[] = [];
@@ -145,11 +132,7 @@ async function scanProfile(
       try {
         const [L, H] = await Promise.all([d.klines(sym, s.ltf, LTF_LIMIT), d.klines(sym, s.htf, HTF_LIMIT)]);
         if (L.length > WARMUP && H.length > 60) data.set(sym, { L, H });
-        else {
-          errors[errKey(sym)] = 'not enough candle history';
-          // look again at the next candle, not every minute (a coin stuck here would keep the scanner from resting)
-          cursor[`${sym}|${s.ltf}`] = Math.floor(now / TF_MS[s.ltf]) * TF_MS[s.ltf] - TF_MS[s.ltf];
-        }
+        else errors[errKey(sym)] = 'not enough candle history';
       } catch (e: any) {
         const msg = String(e?.message ?? e).slice(0, 200);
         if (msg.includes('Invalid symbol') || msg.includes('-1121')) {
@@ -160,50 +143,10 @@ async function scanProfile(
       }
     }
   };
-  await Promise.all(Array.from({ length: 10 }, () => worker()));
+  await Promise.all([worker(), worker(), worker(), worker()]);
 
 
-  // learning reads the recent results of every playbook (digest) plus the live journal
-  const archived = digestIn.map((r) => decodeLite(r, s));
-  const hist = () => (archived.length ? [...archived, ...journal] : journal);
-  let health = playbookHealth(hist(), s);
-  // exit lab: which exit plan each playbook uses for new trades (A unless another plan proved better)
-  // the upkeep's decisions (live + archive + 90-day replay) when fresh; otherwise worked out here from recent trades
-  const dc = decided && now - decided.at < DECIDE_MAX_AGE ? decided : null;
-  const exitChoice = Object.fromEntries(Object.keys(health).map((k) => [k, dc?.exit[k as StrategyId] ?? exitReport(hist(), k as StrategyId, s).choice])) as Record<StrategyId, ExitPlanId>;
-  // entry lab: market or limit (pullback) entries for new trades, per playbook
-  // stop lab: a wider stop (same target, same $ risk) for playbooks whose tight stops keep getting hunted
-  const stopChoice: Record<string, { choice: StopWidth }> = dc
-    ? Object.fromEntries(Object.keys(health).map((k) => [k, { choice: dc.stop[k as StrategyId] ?? 'W10' }]))
-    : stopChoices(hist(), s, Object.keys(health) as StrategyId[]);
-  const entryChoice = Object.fromEntries(Object.keys(health).map((k) => [k, dc?.entry[k as StrategyId] ?? entryReport(hist(), k as StrategyId, s).choice])) as Record<StrategyId, EntryMode>;
-  const coinBlocked = new Set(dc?.coins.blocked ?? []);
-  const liveBefore = new Set(Object.values(health).filter((h) => PROBATION.has(h.strategy) && !h.learning).map((h) => h.strategy));
-  const btcState = btcFilter(hist(), s);
-  // filter lab: which trader's filters have proven themselves for which playbook
-  const lab = dc ? { ...learnFilters([], s), active: dc.filters } : learnFilters(hist(), s);
-  // profit gate (only strategies that are making money lately) and the trend rule, re-judged every scan
-  const pgate = profitGate(hist(), s);
-  const ctOk = counterTrendProven(hist(), s);
-  // account risk: today's result of the signals you were shown, and each playbook's last 10 results
-  const dayStart = Math.floor(now / 86_400_000) * 86_400_000;
-  const todayR = () => hist().filter((e) => e.status === 'ACTIVE' && !e.seed && e.outcome !== 'OPEN' && (e.resolvedAt ?? 0) >= dayStart).reduce((a, e) => a + e.rNet, 0);
-  const cooling = new Set<StrategyId>();
-  if (s.equityCurveFilter) {
-    const per = new Map<StrategyId, JournalEntry[]>();
-    for (const e of hist()) if (e.outcome !== 'OPEN' && !PROBATION.has(e.signal.strategy)) per.set(e.signal.strategy, [...(per.get(e.signal.strategy) ?? []), e]);
-    per.forEach((xs, k) => {
-      const last = clusters(xs.sort((a, b) => (a.resolvedAt ?? 0) - (b.resolvedAt ?? 0))).slice(-10);
-      const avg = last.reduce((a, c) => a + c.reduce((x, e) => x + e.rNet, 0) / c.length, 0) / Math.max(1, last.length);
-      if (last.length >= 10 && avg <= -0.5) cooling.add(k);
-    });
-  }
-  // BTC on the regime timeframe, so every altcoin setup records whether it went with or against BTC
-  let btcH: ReturnType<typeof buildHtf> | null = null;
-  {
-    const b = data.get('BTCUSDT')?.H ?? (await d.klines('BTCUSDT', s.htf, HTF_LIMIT).catch(() => null));
-    if (b && b.length > 60) btcH = buildHtf(b);
-  }
+  let health = playbookHealth(journal, s);
   const ids = new Set(journal.map((e) => e.signal.id));
 
   interface SymCtx {
@@ -226,12 +169,10 @@ async function scanProfile(
     const { L, H } = got;
     const key = `${sym}|${s.ltf}`;
     const last = cursor[key];
-    const isOpen = (e: JournalEntry) => e.signal.symbol === sym && isTracking(e) && e.signal.ltf === s.ltf;
+    const isOpen = (e: JournalEntry) => e.signal.symbol === sym && e.outcome === 'OPEN' && e.signal.ltf === s.ltf;
 
-    // open trades whose last applied candle is older than the history we fetched cannot be verified: drop
-    // them (a closed trade whose exit-lab plans cannot be finished just leaves the exit lab)
-    const stale = (e: JournalEntry) => isOpen(e) && (e.lastT ?? e.signal.time) + step < L[0].t;
-    journal = journal.filter((e) => !(stale(e) && e.outcome === 'OPEN')).map((e) => (stale(e) ? { ...e, exits: undefined, entryAlt: undefined, stops: undefined } : e));
+    // open trades whose last applied candle is older than the history we fetched cannot be verified: drop them
+    journal = journal.filter((e) => !(isOpen(e) && (e.lastT ?? e.signal.time) + step < L[0].t));
 
     // first index that is new for signal search (first ever run: only the latest closed candle)
     const firstNew = last ? L.findIndex((k) => k.t > last) : L.length - 1;
@@ -248,19 +189,20 @@ async function scanProfile(
       if (idx >= 0) start = Math.min(start, idx);
     }
 
+    const lctx = buildLtf(L, s.pine);
     // advance open trades before firstNew
     for (let i = start; i < firstNew; i++) {
       const k = L[i];
       let nRes = 0;
       journal = journal.map((e) => {
-        if (e.signal.symbol !== sym || !isTracking(e) || e.signal.ltf !== s.ltf) return e;
-        const n = advanceEntry(e, k, s);
-        if (e.outcome === 'OPEN' && n.outcome !== 'OPEN') nRes++;
+        if (e.signal.symbol !== sym || e.outcome !== 'OPEN' || e.signal.ltf !== s.ltf) return e;
+        const n = advanceEntry(e, k, s, lctx.ema9[i]);
+        if (n.outcome !== 'OPEN') nRes++;
         return n;
       });
       if (nRes) {
         out.resolvedNow += nRes;
-        health = playbookHealth(hist(), s);
+        health = playbookHealth(journal, s);
       }
     }
 
@@ -268,7 +210,7 @@ async function scanProfile(
       sym,
       L,
       H,
-      lctx: buildLtf(L),
+      lctx,
       hctx: buildHtf(H),
       firstNew,
       start,
@@ -299,43 +241,23 @@ async function scanProfile(
 
       let nRes = 0;
       journal = journal.map((e) => {
-        if (e.signal.symbol !== sym || !isTracking(e) || e.signal.ltf !== s.ltf) return e;
-        const n = advanceEntry(e, k, s);
-        if (e.outcome === 'OPEN' && n.outcome !== 'OPEN') nRes++;
+        if (e.signal.symbol !== sym || e.outcome !== 'OPEN' || e.signal.ltf !== s.ltf) return e;
+        const n = advanceEntry(e, k, s, item.lctx.ema9[i]);
+        if (n.outcome !== 'OPEN') nRes++;
         return n;
       });
       if (nRes) {
         out.resolvedNow += nRes;
-        health = playbookHealth(hist(), s);
+        health = playbookHealth(journal, s);
       }
 
       if (i < WARMUP) continue;
-      // one position per pair at a time (any status, ACTIVE or FILTERED on the same coin); a learning-mode
-      // trade only blocks its own playbook, so tracking it never costs you a real signal
-      const openHere = journal.filter((e) => e.signal.symbol === sym && e.outcome === 'OPEN' && e.signal.ltf === s.ltf);
-      const blocking = openHere.filter((e) => !(e.status === 'PAUSED' && PROBATION.has(e.signal.strategy)));
-      if (blocking.length) continue;
+      // one position per pair at a time (any status, ACTIVE or FILTERED on the same coin)
+      if (journal.some((e) => e.signal.symbol === sym && e.outcome === 'OPEN' && e.signal.ltf === s.ltf)) continue;
 
-      const r = evaluate(sym, item.lctx, i, item.hctx, s, btcH, market[sym]);
+      const r = evaluate(sym, item.lctx, i, item.hctx, s, usedCrossFor(journal, sym, s.ltf));
       if (!r.signal || ids.has(r.signal.id)) continue;
-      const plan = exitChoice[r.signal.strategy] ?? 'A';
-      if (plan !== 'A') r.signal = applyExitPlan(r.signal, plan);
-      const sw = stopChoice[r.signal.strategy]?.choice;
-      if (sw && sw !== 'W10') r.signal = applyStopWidth(r.signal, sw, s);
-      if (entryChoice[r.signal.strategy] === 'LIMIT') r.signal = applyLimitEntry(r.signal);
-      if (openHere.some((e) => e.signal.strategy === r.signal!.strategy)) continue;
-      let g = gate(r.signal, model, health, s, btcState);
-      if (g.status === 'ACTIVE') {
-        const f = blockedBy(r.signal, lab);
-        if (f) g = { ...g, status: 'FILTERED', reason: `learned filter: ${f.label}` };
-        else if (cooling.has(r.signal.strategy)) g = { ...g, status: 'FILTERED', reason: 'cooling off: its last 10 results averaged below -0.5R' };
-        else if (s.trendOnly && counterTrend(r.signal) && !ctOk.has(r.signal.strategy)) g = { ...g, status: 'FILTERED', reason: 'trend rule: against the higher-timeframe trend' };
-        else if (s.profitOnly && coinBlocked.has(r.signal.symbol)) g = { ...g, status: 'FILTERED', reason: `coin rule: ${r.signal.symbol} keeps losing lately (all strategies); it comes back when it recovers` };
-        else if (s.profitOnly) {
-          const why = gateBlock(r.signal, pgate);
-          if (why) g = { ...g, status: 'FILTERED', reason: why };
-        }
-      }
+      const g = gate(r.signal, model, health, s);
       r.signal.pWin = g.pWin;
       setupsAtT.push({ signal: r.signal, g, k });
     }
@@ -358,33 +280,14 @@ async function scanProfile(
       return b.signal.rr - a.signal.rr;
     });
 
-    const dayR = s.dailyLossLimitR > 0 ? todayR() : 0;
-    const groupOpen = new Map<string, number>();
-    for (const e of journal) if (e.outcome === 'OPEN' && e.status === 'ACTIVE') groupOpen.set(coinGroup(e.signal.symbol), (groupOpen.get(coinGroup(e.signal.symbol)) ?? 0) + 1);
-    let taken = 0;
     for (let idx = 0; idx < activeSetups.length; idx++) {
       const item = activeSetups[idx];
       let status = item.g.status;
-      const grp = coinGroup(item.signal.symbol);
-      const note = (why: string) => {
+      if (idx >= availableSlots) {
         status = 'FILTERED';
-        item.signal.scenario = (item.signal.scenario ? item.signal.scenario + ' · ' : '') + why;
-      };
-      const why = riskBlock(s, dayR, grp, groupOpen.get(grp) ?? 0, taken, availableSlots);
-      const same = s.maxSameSide > 0 ? sameSideCount(journal, item.signal.side, item.k.t, step) : 0;
-      // delay guard: the signal reaches you at the next scan; if price already ran too far, the entry is gone
-      const px = market[item.signal.symbol]?.price;
-      const risk = Math.abs(item.signal.entry - item.signal.sl) || 1e-12;
-      const ran = px ? ((px - item.signal.entry) / risk) * (item.signal.side === 'LONG' ? 1 : -1) : 0;
-      if (why) note(why);
-      else if (px && ran > 0.4) note(`late: price already ran +${ran.toFixed(2)}R towards the target before the signal could be sent (entry missed)`);
-      else if (px && ran < -0.6) note(`late: price already moved ${ran.toFixed(2)}R towards the stop before the signal could be sent`);
-      else if (s.maxSameSide > 0 && same >= s.maxSameSide) note(`same-direction cap: already ${same} ${item.signal.side} signals in the last 6 candles (one market move)`);
-      if (status === 'ACTIVE') {
-        taken++;
-        groupOpen.set(grp, (groupOpen.get(grp) ?? 0) + 1);
+        item.signal.scenario = (item.signal.scenario ? item.signal.scenario + ' · ' : '') + 'max open trades / one new trade per candle';
       }
-      journal.push(newEntry(item.signal, status, item.k.t));
+      journal.push({ signal: item.signal, status, outcome: 'OPEN', rNet: 0, barsOpen: 0, lastT: item.k.t });
       ids.add(item.signal.id);
       out.newSignals.push(`${item.signal.id}:${status}`);
       const closedAgo = now - (item.k.t + step);
@@ -392,9 +295,7 @@ async function scanProfile(
     }
 
     for (const item of otherSetups) {
-      // paused / learning setups are tracked as numbers only: their write-up would be re-saved on every scan
-      const sig = item.g.status === 'PAUSED' ? { ...item.signal, scenario: '', drawing: undefined } : item.signal;
-      journal.push(newEntry(sig, item.g.status, item.k.t));
+      journal.push({ signal: item.signal, status: item.g.status, outcome: 'OPEN', rNet: 0, barsOpen: 0, lastT: item.k.t });
       ids.add(item.signal.id);
       out.newSignals.push(`${item.signal.id}:${item.g.status}`);
     }
@@ -405,9 +306,7 @@ async function scanProfile(
     out.processed.push(item.sym);
   }
 
-  // a bot that has never been trained learns as soon as it has enough trades; after that the AI filter
-  // retrains every few hours on weeks of history (see maintain.ts)
-  if (out.resolvedNow && !model && resolved(journal).length >= s.metaMinSamples) {
+  if (out.resolvedNow && resolved(journal).length >= s.metaMinSamples) {
     const m = retrain(journal, s, model);
     if (m) {
       model = m;
@@ -415,12 +314,7 @@ async function scanProfile(
     }
   }
 
-  // finished trades leave the live journal (to the closed lists and the archive); the digest learns them now
-  const split = splitFinished(journal);
-  journal = split.tracking;
-  const digest = split.finished.length ? buildDigest([...digestIn, ...split.finished.map(encodeLite)]) : null;
-  const promoted = Object.values(health).filter((h) => PROBATION.has(h.strategy) && !h.learning && !liveBefore.has(h.strategy)).map((h) => h.strategy);
-  return { journal, finished: split.finished, digest, model, cursor, ...out, prunedSymbols: invalidSymbols, errorCount: Object.keys(errors).length - errsBefore, promoted };
+  return { journal, model, cursor, ...out, prunedSymbols: invalidSymbols, errorCount: Object.keys(errors).length - errsBefore };
 }
 
 export async function runScan(d: ScanDeps): Promise<ScanReport> {
@@ -429,9 +323,7 @@ export async function runScan(d: ScanDeps): Promise<ScanReport> {
   const report: ScanReport = { processed: [], newSignals: [], notified: 0, resolvedNow: 0, retrained: false, errors: {}, profiles: {} };
 
   // quick check without the lock: is any profile due?
-  // quiet minutes cost two reads; every 10th minute also checks whether archive upkeep is overdue
-  const checkUpkeep = Math.floor(now / 60_000) % 10 === 3;
-  const [rawS, rawC, rawU, rawSt] = await d.kv.pipe([['GET', K.settings], ['GET', K.cursor], ['GET', UNIVERSE_KEY], ...(checkUpkeep ? [['GET', K.status]] : [])]);
+  const [rawS, rawC] = await d.kv.pipe([['GET', K.settings], ['GET', K.cursor]]);
   {
     let s0: Settings;
     let c0: Record<string, number>;
@@ -442,9 +334,6 @@ export async function runScan(d: ScanDeps): Promise<ScanReport> {
       s0 = cleanSettings({});
       c0 = {};
     }
-    const u0 = parseUniverse(rawU);
-    const sUser = s0;
-    s0 = { ...s0, watchlist: watchOf(s0, u0) };
     let anyDue = dueSymbols(s0, c0, now).length > 0;
     const extras = profileList(s0).filter((p) => p.id !== MAIN);
     if (!anyDue && extras.length) {
@@ -459,73 +348,20 @@ export async function runScan(d: ScanDeps): Promise<ScanReport> {
         return dueSymbols(settingsFor(s0, p.id), c, now).length > 0;
       });
     }
-    if (!anyDue) {
-      // a quiet minute: do any overdue archive tidy-up + retrain here, so it never competes with a scan
-      let maint: Record<string, number> = {};
-      try {
-        maint = (rawSt ? JSON.parse(rawSt) : {}).maint ?? {};
-      } catch {
-        /* none yet */
-      }
-      const overdue = checkUpkeep ? profileList(s0).filter((p) => now - (maint[p.id] ?? 0) >= MAINT_EVERY_MS) : [];
-      // the automatic coin list: refreshed hourly on a quiet minute (never competes with a scan)
-      if (!overdue.length && sUser.autoCoins && d.universe && (!u0 || now - u0.at >= UNIVERSE_EVERY_MS)) {
-        try {
-          const stNow = await loadStatus(d.kv);
-          report.universe = await refreshUniverse(d.kv, d.universe, sUser, stNow.scanMs, now, d.send);
-        } catch (e: any) {
-          report.errors['coin list'] = String(e?.message ?? e).slice(0, 160);
-        }
-        return { ...report, skipped: 'nothing-due' };
-      }
-      if (!overdue.length) return { ...report, skipped: 'nothing-due' };
-      const lock = await acquireLock(d.kv);
-      if (!lock) return { ...report, skipped: 'locked' };
-      try {
-        const st0 = await loadAll(d.kv);
-        const maintAt = { ...(st0.status.maint ?? {}) };
-        const av = { ...(st0.status.av ?? {}) };
-        let retrained = false;
-        for (const p of overdue) {
-          const one = p.id === MAIN ? st0 : await loadAll(d.kv, p.id);
-          try {
-            const m = await maintain(d.kv, p.id, settingsFor(st0.settings, p.id), one.live, one.model, now);
-            maintAt[p.id] = now;
-            av[p.id] = (av[p.id] ?? 0) + 1;
-            retrained ||= m.retrained;
-            if (p.id === MAIN) report.retrained = m.retrained;
-          } catch (e: any) {
-            report.errors[`maintenance (${p.id})`] = String(e?.message ?? e).slice(0, 160);
-          }
-        }
-        const cur = await loadStatus(d.kv);
-        await d.kv.pipe(saveCmds({ status: { ...cur, maint: maintAt, av, ver: cur.ver + (retrained ? 1 : 0) } }));
-      } finally {
-        await releaseLock(d.kv, lock);
-      }
-      return { ...report, skipped: 'nothing-due' };
-    }
+    if (!anyDue) return { ...report, skipped: 'nothing-due' };
   }
 
   const lock = await acquireLock(d.kv);
   if (!lock) return { ...report, skipped: 'locked' };
   const fresh: Signal[] = [];
-  const promotions: { bot: string; strategy: StrategyId }[] = [];
   let st: ServerStatus;
   let settings: Settings;
   try {
     const shared = await loadAll(d.kv);
-    // your pairs + the automatic coin list (your settings keep only your own pairs)
-    const userWatch = shared.settings.watchlist;
-    settings = { ...shared.settings, watchlist: watchOf(shared.settings, shared.universe) };
+    settings = shared.settings;
     st = shared.status;
     let changed = false;
-    // live funding / open interest once per run for every pair (best effort: missing = unknown)
-    const market = d.market ? await d.market(settings.watchlist).catch(() => ({})) : {};
     const profStatus: Record<string, ProfileStatus> = { ...(st.profiles ?? {}) };
-    const maintAt: Record<string, number> = { ...(st.maint ?? {}) };
-    const archiveVer: Record<string, number> = { ...(st.av ?? {}) };
-    promotions.length = 0;
     for (const prof of profileList(settings)) {
       // the main bot always runs; an extra bot waits for the next minute if this run is already long
       if (prof.id !== MAIN && Date.now() - started > EXTRA_PROFILE_BUDGET_MS) {
@@ -533,31 +369,13 @@ export async function runScan(d: ScanDeps): Promise<ScanReport> {
         continue;
       }
       const state = prof.id === MAIN ? shared : await loadAll(d.kv, prof.id);
-      const r = await scanProfile(d, prof.id, settings, state.journal, state.model, state.cursor, now, fresh, report.errors, state.digest, market, state.decide);
+      const r = await scanProfile(d, prof.id, settings, state.journal, state.model, state.cursor, now, fresh, report.errors);
       if (r.prunedSymbols.length) {
         settings.watchlist = settings.watchlist.filter((x) => !r.prunedSymbols.includes(x));
-        if (userWatch.some((x) => r.prunedSymbols.includes(x))) await d.kv.pipe(saveCmds({ settings: { ...shared.settings, watchlist: userWatch.filter((x) => !r.prunedSymbols.includes(x)) } }));
+        await d.kv.pipe(saveCmds({ settings }));
       }
-      await d.kv.pipe([
-        ...saveCmds({ journal: r.journal, model: r.retrained ? r.model : undefined, cursor: r.cursor, profile: prof.id, digest: r.digest ?? undefined }),
-        ...finishCmds(r.finished, prof.id)
-      ]);
-      // every few hours: tidy the archive, rebuild the digest, retrain the AI on weeks of trades
-      if (now - (maintAt[prof.id] ?? 0) >= MAINT_EVERY_MS && Date.now() - started < 15_000) {
-        try {
-          const m = await maintain(d.kv, prof.id, settingsFor(settings, prof.id), r.journal, r.model, now);
-          maintAt[prof.id] = now;
-          archiveVer[prof.id] = (archiveVer[prof.id] ?? 0) + 1;
-          if (m.retrained) {
-            changed = true;
-            if (prof.id === MAIN) report.retrained = true;
-          }
-        } catch (e: any) {
-          report.errors[`maintenance (${prof.id})`] = String(e?.message ?? e).slice(0, 160);
-        }
-      }
+      await d.kv.pipe(saveCmds({ journal: r.journal, model: r.retrained ? r.model : undefined, cursor: r.cursor, profile: prof.id }));
       if (r.newSignals.length || r.resolvedNow || r.retrained) changed = true;
-      for (const k of r.promoted) promotions.push({ bot: prof.label, strategy: k });
       report.profiles![prof.id] = { processed: r.processed, newSignals: r.newSignals, resolvedNow: r.resolvedNow, retrained: r.retrained };
       if (prof.id === MAIN) {
         report.processed = r.processed;
@@ -569,44 +387,18 @@ export async function runScan(d: ScanDeps): Promise<ScanReport> {
       }
     }
 
-    // how long a full scan takes: the automatic coin list grows or shrinks with it
-    const took = Date.now() - started;
-    // the automatic coin list, when it is due and this scan left time for it (also done on quiet minutes)
-    if (shared.settings.autoCoins && d.universe && (!shared.universe || now - shared.universe.at >= UNIVERSE_EVERY_MS) && took < 25_000) {
-      try {
-        report.universe = await refreshUniverse(d.kv, d.universe, shared.settings, st.scanMs, now, d.send);
-      } catch (e: any) {
-        report.errors['coin list'] = String(e?.message ?? e).slice(0, 160);
-      }
-    }
-    const scanMs = report.processed.length >= 5 ? Math.round(st.scanMs ? 0.7 * st.scanMs + 0.3 * took : took) : st.scanMs;
     st = {
       ...st,
       ver: st.ver + (changed ? 1 : 0),
       lastScan: now,
-      ...(scanMs ? { scanMs } : {}),
       errors: report.errors,
       lastError: Object.keys(report.errors).length ? `${Object.keys(report.errors).length} pair(s) failed: ${Object.values(report.errors)[0]}` : '',
       lastSignalAt: fresh.length ? now : st.lastSignalAt,
-      profiles: profStatus,
-      maint: maintAt,
-      av: archiveVer
+      profiles: profStatus
     };
     await d.kv.pipe(saveCmds({ status: st }));
   } finally {
     await releaseLock(d.kv, lock);
-  }
-
-  // a learning-mode playbook just earned live signals: tell every device once
-  if (promotions.length) {
-    const subs = await listSubs(d.kv);
-    await Promise.all(
-      [...subs.values()].flatMap((rec) =>
-        promotions.map((p) =>
-          d.send(rec.sub, { title: `New strategy live (${p.bot})`, body: `${STRATEGY_LABEL[p.strategy]} proved itself over ${PROMOTE_MIN_TRADES}+ tracked trades and now sends signals. It goes back to learning mode if its results fade.`, tag: `promo-${p.strategy}`, url: '/?tab=agent' }).catch(() => 'x')
-        )
-      )
-    );
   }
 
   // notifications (after saving, so a slow push service can't lose the scan)

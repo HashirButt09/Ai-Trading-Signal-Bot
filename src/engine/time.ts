@@ -10,8 +10,9 @@ export const TF_MS: Record<string, number> = {
   '1d': 86_400_000
 };
 
-export const LTF_OPTIONS = ['1m', '3m', '5m', '15m', '30m'];
+export const LTF_OPTIONS = ['1m', '3m', '5m', '15m', '30m', '1h', '4h'];
 export const HTF_OPTIONS = ['15m', '30m', '1h', '4h', '1d'];
+export const CHART_TIMEFRAMES = ['3m', '5m', '15m', '1h', '4h'] as const;
 
 /** sensible default context timeframe for an execution timeframe */
 export const DEFAULT_HTF: Record<string, string> = {
@@ -19,5 +20,7 @@ export const DEFAULT_HTF: Record<string, string> = {
   '3m': '15m',
   '5m': '1h',
   '15m': '4h',
-  '30m': '4h'
+  '30m': '4h',
+  '1h': '4h',
+  '4h': '1d'
 };

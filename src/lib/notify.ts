@@ -37,11 +37,14 @@ function beep(long: boolean) {
 const fmt = (p: number) => (p >= 100 ? p.toFixed(2) : p >= 1 ? p.toFixed(4) : p.toPrecision(4));
 
 export function signalText(s: Signal): string {
+  const qtyLine = s.qty !== undefined ? `Qty ${s.qty} | ` : '';
+  const loss = s.plannedRiskUsd ?? s.estLossUsd;
+  const tpLine = s.rewardUsd !== undefined ? ` ($${s.rewardUsd.toFixed(2)}, ${s.rr.toFixed(2)}R)` : ` (${s.rr.toFixed(2)}R)`;
   return (
     `${s.side} ${s.symbol} (${s.ltf})\n` +
-    `Playbook: ${playName(s)}\n` +
-    `Entry ${fmt(s.entry)} | SL ${fmt(s.sl)} (${(s.slPct * 100).toFixed(2)}%) | TP ${fmt(s.tp)} (${s.rr.toFixed(2)}R)\n` +
-    `Leverage ${s.leverage}x | Margin $${s.margin.toFixed(2)} | Est. loss at SL $${s.estLossUsd.toFixed(2)}\n\n` +
+    `Strategy: ${playName(s)}\n` +
+    `${qtyLine}Entry ${fmt(s.entry)} | SL ${fmt(s.sl)} (${(s.slPct * 100).toFixed(2)}%) | TP ${fmt(s.tp)}${tpLine}\n` +
+    `Leverage ${s.leverage}x | Planned Risk $${loss.toFixed(2)}\n\n` +
     s.scenario
   );
 }

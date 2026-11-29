@@ -1,6 +1,7 @@
 // HTTP-level tests of /api/state, /api/push and /api/scan with a fake Upstash behind fetch.
 import { memoryKv } from '../server/kv';
 import { K } from '../server/store';
+import { profileList } from '../src/engine/profiles';
 
 let fails = 0;
 const ok = (c: boolean, m: string) => {
@@ -113,7 +114,7 @@ process.env.CRON_SECRET = 'cron-123';
 r = await body(await scan.GET(req('/api/scan?key=wrong')));
 ok(r.status === 401, 'scan rejects a wrong key');
 r = await body(await scan.GET(req('/api/scan?key=cron-123')));
-ok(r.status === 200 && binanceHits > 0 && Object.keys(r.j.errors).length === 2, 'scan with ?key works and reports per-pair Binance errors');
+ok(r.status === 200 && binanceHits > 0 && Object.keys(r.j.errors).length === saved.watchlist.length * profileList(saved).length, 'scan with ?key works and reports per-pair Binance errors');
 const st = JSON.parse(mem.data.get(K.status));
 ok(st.lastError.includes('restricted location'), 'region-block error surfaces in status for the app');
 r = await body(await scan.GET(req('/api/scan', { auth: 'Bearer cron-123' })));

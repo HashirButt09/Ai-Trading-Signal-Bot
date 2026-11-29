@@ -146,7 +146,7 @@ export async function POST(request: Request): Promise<Response> {
   const apiKey = process.env.GEMINI_API_KEY || process.env.gemini_api_key;
   if (!apiKey) return json({ error: 'GEMINI_API_KEY is not set on the server. Add it in Vercel -> Settings -> Environment Variables, then redeploy.' }, 500);
 
-  const passcode = process.env.REVIEW_PASSCODE || process.env.review_passcode;
+  const passcode = process.env.REVIEW_PASSCODE || process.env.review_passcode || process.env.APP_PASSCODE || process.env.app_passcode;
   if (passcode && request.headers.get('x-app-key') !== passcode) {
     return json({ error: 'Wrong or missing passcode. Enter it in Settings -> AI review.' }, 401);
   }

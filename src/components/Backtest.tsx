@@ -2,9 +2,9 @@ import { playName } from '../engine/names';
 import { useState } from 'react';
 import type { Scanner } from '../lib/scanner';
 import { fetchHistory } from '../lib/binance';
-import { TF_MS } from '../engine/time';
+import { CHART_TIMEFRAMES, DEFAULT_HTF, TF_MS } from '../engine/time';
 import { runBacktest, summarize, type BacktestResult, type BtTrade } from '../engine/backtest';
-import { STRATEGY_LABEL, type StrategyId } from '../engine/types';
+import { optimalPineFor, STRATEGY_LABEL, type Settings, type StrategyId } from '../engine/types';
 import { MAIN, profileList, settingsFor } from '../engine/profiles';
 import { computeStats } from '../engine/journal';
 import { localTime, num, pct, usd } from '../lib/format';
@@ -25,17 +25,21 @@ function Equity({ eq }: { eq: number[] }) {
   );
 }
 
-interface CompareRow { label: string; n: number; winRate: number; avgR: number; totalR: number; maxDD: number }
+interface CompareRow { label: string; n: number; winRate: number; avgR: number; totalR: number; pf: number; pnlUsd: number; maxDD: number }
 
 /**
- * Backtest one bot (5m / 1h or 15m / 4h) or both side by side. Choosing a bot here never changes your
- * settings or the live bots; "Train AI" sends the trades to the chosen bot's own journal.
+ * Backtest any timeframe (3m, 5m, 15m, 1h, 4h) or compare all 5 side by side.
  */
 export function Backtest({ scanner, onImport }: { scanner: Scanner; onImport: (profile: string, entries: BtTrade['entry'][]) => void }) {
   const bots = profileList(scanner.settings);
-  const [bot, setBot] = useState<string>(MAIN);
-  const botId = bot === 'both' || bots.some((b) => b.id === bot) ? bot : MAIN;
-  const s = settingsFor(scanner.settings, botId === 'both' ? MAIN : botId);
+  const tfChoices = CHART_TIMEFRAMES.map((tf) => ({
+    key: tf,
+    ltf: tf,
+    htf: DEFAULT_HTF[tf] ?? '4h',
+    label: `${tf} / ${DEFAULT_HTF[tf] ?? '4h'}`
+  }));
+  const [pick, setPick] = useState<string>(scanner.settings.ltf || '15m');
+  const [useOptimal, setUseOptimal] = useState(true);
   const [cmp, setCmp] = useState<CompareRow[] | null>(null);
   const [sym, setSym] = useState('ALL');
   const [days, setDays] = useState(30);
@@ -45,24 +49,40 @@ export function Backtest({ scanner, onImport }: { scanner: Scanner; onImport: (p
   const [res, setRes] = useState<BacktestResult | null>(null);
   const [seeded, setSeeded] = useState(false);
 
-  const simulate = async (s: typeof scanner.settings, tag: string) => {
-    const list = sym === 'ALL' ? s.watchlist : [sym];
-    const ltfN = Math.ceil((days * 86_400_000) / TF_MS[s.ltf]);
-    const htfN = Math.ceil((days * 86_400_000) / TF_MS[s.htf]) + 120;
+  const settingsForPick = (tfKey: string): { s: Settings; profileId: string } => {
+    const matchBot = bots.find((b) => b.ltf === tfKey);
+    const base = matchBot ? settingsFor(scanner.settings, matchBot.id) : { ...scanner.settings, ltf: tfKey, htf: DEFAULT_HTF[tfKey] ?? '4h' };
+    if (!useOptimal) return { s: base, profileId: matchBot?.id ?? MAIN };
+    const opt = optimalPineFor(tfKey, base.pine);
+    return {
+      profileId: matchBot?.id ?? MAIN,
+      s: {
+        ...base,
+        pine: opt,
+        tpR: +(opt.rewardUsd / Math.max(0.01, opt.riskUsd)).toFixed(4)
+      }
+    };
+  };
+
+  const activeChoice = pick === 'all' ? settingsForPick(scanner.settings.ltf) : settingsForPick(pick);
+  const s = activeChoice.s;
+
+  const simulate = async (cfg: Settings, tag: string) => {
+    const list = sym === 'ALL' ? cfg.watchlist : [sym];
+    const ltfN = Math.ceil((days * 86_400_000) / TF_MS[cfg.ltf]) + 130;
+    const htfN = Math.ceil((days * 86_400_000) / TF_MS[cfg.htf]) + 120;
     let all: BtTrade[] = [];
     let candles = 0;
-    // BTC on the regime timeframe, so each setup knows whether it went with or against BTC's trend
-    const btc = await fetchHistory('BTCUSDT', s.htf, htfN).catch(() => null);
     for (let k = 0; k < list.length; k++) {
       setMsg(`${tag}Downloading ${list[k]} (${k + 1}/${list.length})…`);
-      const [l, h] = await Promise.all([fetchHistory(list[k], s.ltf, ltfN), fetchHistory(list[k], s.htf, htfN)]);
+      const [l, h] = await Promise.all([fetchHistory(list[k], cfg.ltf, ltfN), fetchHistory(list[k], cfg.htf, htfN)]);
       setMsg(`${tag}Simulating ${list[k]}…`);
       await new Promise((r) => setTimeout(r, 20)); // let the UI paint
-      all = all.concat(runBacktest(list[k], l, h, s, btc).trades);
+      all = all.concat(runBacktest(list[k], l, h, cfg).trades);
       candles += l.length;
     }
     all.sort((a, b) => a.entry.signal.time - b.entry.signal.time);
-    return summarize(sym === 'ALL' ? 'ALL' : sym, candles, all, s);
+    return summarize(sym === 'ALL' ? 'ALL' : sym, candles, all, cfg);
   };
 
   const run = async () => {
@@ -72,12 +92,13 @@ export function Backtest({ scanner, onImport }: { scanner: Scanner; onImport: (p
     setCmp(null);
     setSeeded(false);
     try {
-      if (botId === 'both') {
+      if (pick === 'all') {
         const rows: CompareRow[] = [];
-        for (const b of bots) {
-          const r = await simulate(settingsFor(scanner.settings, b.id), `${b.label}: `);
-          const st = computeStats(r.trades.map((t) => t.entry.rNet));
-          rows.push({ label: b.label, n: st.n, winRate: st.winRate, avgR: st.avgR, totalR: st.totalR, maxDD: st.maxDrawdownR });
+        for (const t of tfChoices) {
+          const { s: cfg } = settingsForPick(t.ltf);
+          const r = await simulate(cfg, `${t.label}: `);
+          const st = computeStats(r.trades.map((tr) => tr.entry.rNet));
+          rows.push({ label: t.label, n: st.n, winRate: st.winRate, avgR: st.avgR, totalR: st.totalR, pf: st.profitFactor, pnlUsd: r.pnlUsd, maxDD: r.maxDrawdownUsd });
         }
         setCmp(rows);
         setMsg('');
@@ -111,48 +132,52 @@ export function Backtest({ scanner, onImport }: { scanner: Scanner; onImport: (p
       <div className="card">
         <div className="label">Backtest the exact same rules on real Binance history</div>
         <div className="row gap wrap" style={{ marginTop: 8 }}>
-          {bots.length > 1 && (
-            <select value={botId} onChange={(e) => { setBot(e.target.value); setRes(null); setCmp(null); }} aria-label="Which bot to test">
-              {bots.map((b) => <option key={b.id} value={b.id}>{b.label} bot</option>)}
-              <option value="both">Compare both bots</option>
-            </select>
-          )}
+          <select value={pick} onChange={(e) => { setPick(e.target.value); setRes(null); setCmp(null); }} aria-label="Which timeframe to test">
+            {tfChoices.map((t) => <option key={t.key} value={t.key}>{t.label} timeframe</option>)}
+            <option value="all">Compare all 5 timeframes</option>
+          </select>
           <select value={sym} onChange={(e) => setSym(e.target.value)}>
             <option value="ALL">All watchlist pairs</option>
             {s.watchlist.map((x) => <option key={x}>{x}</option>)}
           </select>
           <select value={days} onChange={(e) => setDays(+e.target.value)}>
-            {[7, 14, 30, 60, 90].map((d) => <option key={d} value={d}>{d} days</option>)}
+            {[7, 14, 30, 60, 90, 180].map((d) => <option key={d} value={d}>{d} days</option>)}
           </select>
-          <span className="muted small">{botId === 'both' ? bots.map((b) => b.label).join(' vs ') : `${s.ltf} execution · ${s.htf} regime`} · fees {pct(s.takerFee, 3)}/side + slippage {pct(s.slippage, 3)}</span>
+          <label className="check" style={{ margin: 0 }}>
+            <input type="checkbox" checked={useOptimal} onChange={(e) => setUseOptimal(e.target.checked)} />
+            Use optimal settings per timeframe
+          </label>
+          <span className="muted small">{pick === 'all' ? '3m, 5m, 15m, 1h, 4h' : `${s.ltf} execution · ${s.htf} regime`} · fees {pct(s.takerFee, 3)}/side + slippage {pct(s.slippage, 3)}</span>
           <button className="btn primary" disabled={busy} onClick={run}>{busy ? 'Running…' : 'Run backtest'}</button>
         </div>
         {msg && <div className="muted small" style={{ marginTop: 8 }}>{msg}</div>}
         {err && <div className="down-t small" style={{ marginTop: 8 }}>{err}</div>}
-        {bots.length > 1 && <div className="muted small" style={{ marginTop: 8 }}>Choosing a bot here only changes this test, never your settings or the live bots.</div>}
+        <div className="muted small" style={{ marginTop: 8 }}>Choosing a timeframe here only runs this backtest and never changes your saved settings.</div>
       </div>
 
       {cmp && (
         <div className="card">
-          <div className="label">Both bots, same pairs and period</div>
+          <div className="label">All 5 timeframes, same pairs and period</div>
           <div className="tablewrap">
             <table className="small" style={{ width: '100%' }}>
-              <thead><tr><th style={{ textAlign: 'left' }}>Bot</th><th>Trades</th><th>Win rate</th><th>Avg R</th><th>Total R</th><th>Max DD</th></tr></thead>
+              <thead><tr><th style={{ textAlign: 'left' }}>Timeframe</th><th>Trades</th><th>Win rate</th><th>Avg R</th><th>Total R</th><th>PF</th><th>Net P&amp;L</th><th>Max DD</th></tr></thead>
               <tbody>
                 {cmp.map((r) => (
                   <tr key={r.label}>
                     <td>{r.label}</td>
                     <td>{r.n}</td>
-                    <td>{pct(r.winRate, 0)}</td>
-                    <td className={r.avgR >= 0 ? 'up-t' : 'down-t'}>{num(r.avgR, 2)}R</td>
+                    <td>{pct(r.winRate, 1)}</td>
+                    <td className={r.avgR >= 0 ? 'up-t' : 'down-t'}>{num(r.avgR, 3)}R</td>
                     <td className={r.totalR >= 0 ? 'up-t' : 'down-t'}>{num(r.totalR, 1)}R</td>
-                    <td>{num(r.maxDD, 1)}R</td>
+                    <td>{Number.isFinite(r.pf) ? num(r.pf, 2) : '—'}</td>
+                    <td className={r.pnlUsd >= 0 ? 'up-t' : 'down-t'}>{usd(r.pnlUsd)}</td>
+                    <td>{usd(-r.maxDD)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <div className="muted small" style={{ marginTop: 6 }}>Compare the average R and total R (after fees), not the win rate alone. Fewer than about 30 trades is too few to judge.</div>
+          <div className="muted small" style={{ marginTop: 6 }}>Compare accuracy (win rate), average R, Profit Factor, and Net P&amp;L (after fees). Fewer than about 30 trades is too few to judge.</div>
         </div>
       )}
 
@@ -163,7 +188,7 @@ export function Backtest({ scanner, onImport }: { scanner: Scanner; onImport: (p
             <Stat label="Win rate" v={pct(res.stats.winRate, 1)} />
             <Stat label="Expectancy" v={`${num(res.stats.avgR, 3)}R`} good={res.stats.avgR > 0} />
             <Stat label="Profit factor" v={num(res.stats.profitFactor)} good={res.stats.profitFactor > 1} />
-            <Stat label="Net P&L (≈$2 risk/trade)" v={usd(res.pnlUsd)} good={res.pnlUsd > 0} />
+            <Stat label={`Net P&L (≈$${(s.pine?.riskUsd ?? s.maxLossUsd).toFixed(2)} risk/trade)`} v={usd(res.pnlUsd)} good={res.pnlUsd > 0} />
             <Stat label="Max drawdown" v={usd(-res.maxDrawdownUsd)} good={false} neutral />
           </div>
 
@@ -205,7 +230,7 @@ export function Backtest({ scanner, onImport }: { scanner: Scanner; onImport: (p
 
           <div className="card row between wrap gap">
             <div className="small muted">Feed these {res.trades.length} resolved trades to the AI filter so it starts with real examples instead of zero.</div>
-            <button className="btn primary" disabled={seeded || res.trades.length === 0} onClick={() => { onImport(botId === 'both' ? MAIN : botId, res.trades.map((t) => t.entry)); setSeeded(true); }}>
+            <button className="btn primary" disabled={seeded || res.trades.length === 0} onClick={() => { onImport(activeChoice.profileId, res.trades.map((t) => t.entry)); setSeeded(true); }}>
               {seeded ? 'AI trained ✓' : 'Train AI on these trades'}
             </button>
           </div>

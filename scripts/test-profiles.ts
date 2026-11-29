@@ -1,12 +1,10 @@
 // The 15m / 4h bot runs beside the main 5m / 1h bot: own journal, model, health, cursors and agent,
 // shared settings. The main bot's stored data must stay exactly as it was.
-import { MECHANICS } from './legacy';
 import { DEFAULT_SETTINGS, type Candle, type JournalEntry, type Settings } from '../src/engine/types';
 import { TF_MS } from '../src/engine/time';
 import { memoryKv } from '../server/kv';
 import { runScan, EXTRA_PROFILE_BUDGET_MS } from '../server/scan';
-import { cleanSettings, K, loadAll, PK } from '../server/store';
-const recent = async (kvx: any, id = 'main') => (await loadAll(kvx, id, true)).journal;
+import { cleanSettings, K, PK } from '../server/store';
 import { cleanProfiles, MAIN, profileList, settingsFor, withTuned } from '../src/engine/profiles';
 import { loadAgent, paramsOf, resumeAgent, runAgent } from '../server/agent';
 
@@ -16,14 +14,20 @@ const ok = (c: boolean, m: string) => { console.log(`${c ? 'PASS' : 'FAIL'}  ${m
 // ---------- pure helpers ----------
 {
   const s = cleanSettings({});
-  ok(s.profiles.length === 1 && s.profiles[0].ltf === '15m' && s.profiles[0].htf === '4h', 'default settings add the 15m / 4h bot');
-  ok(profileList(s).map((p) => p.id).join() === 'main,15m', 'main bot first, then 15m');
+  const ids = profileList(s).map((p) => p.id);
+  ok(s.profiles.length === 4 && ['3m', '15m', '1h', '4h'].every((id) => s.profiles.some((p) => p.id === id)), 'default settings add 3m, 15m, 1h and 4h bots');
+  ok(ids.join() === 'main,3m,15m,1h,4h', `main bot first, then extra timeframes (${ids.join()})`);
   const old = cleanSettings({ ltf: '5m', htf: '1h', tpR: 1.5 } as Partial<Settings>);
-  ok(old.ltf === '5m' && old.tpR === 1.5 && old.profiles[0].id === '15m', 'old stored settings keep their values and gain the 15m bot');
+  ok(old.ltf === '5m' && old.tpR === 1.5 && old.profiles.some((p) => p.id === '15m'), 'old stored settings keep their values and gain extra timeframe bots');
   ok(cleanProfiles([{ id: '15m', ltf: '5m', htf: '1h', enabled: true }], '5m').length === 0, 'a profile on the main timeframe is ignored');
   ok(cleanProfiles([{ id: 'BAD!', ltf: '15m', htf: '4h' }, { id: 'x', ltf: '15m', htf: '5m' }], '5m').length === 0, 'malformed profiles are dropped');
   const p15 = settingsFor(s, '15m');
   ok(p15.ltf === '15m' && p15.htf === '4h' && p15.maxLossUsd === s.maxLossUsd && p15.watchlist === s.watchlist, '15m bot shares risk and pairs, has its own timeframes');
+  const p1h = settingsFor(s, '1h');
+  const p4h = settingsFor(s, '4h');
+  ok(p15.pine.atrMultiplier === 3 && p1h.pine.rewardUsd === 3.4 && p4h.pine.atrMultiplier === 3.5, 'each timeframe bot carries its optimal strategy preset');
+  const customRisk = { ...s, pine: { ...s.pine, riskUsd: 3.5, accountBalance: 250 } };
+  ok(settingsFor(customRisk, '15m').pine.riskUsd === 3.5 && settingsFor(customRisk, '1h').pine.accountBalance === 250 && settingsFor(customRisk, '1h').pine.rewardUsd === 3.4, 'shared risk & balance edits propagate across all timeframe bots while keeping each TF preset');
   ok(settingsFor(s, MAIN) === s, 'main bot uses the settings as they are');
   const tuned = withTuned(s, '15m', { ...paramsOf(p15), tpR: 2.1 });
   ok(tuned.tpR === s.tpR && settingsFor(tuned, '15m').tpR === 2.1, "the 15m agent's tuning stays with the 15m bot, main values untouched");
@@ -66,7 +70,7 @@ const send = async (_s: any, p: any) => (sent.push(p.title), 'ok' as const);
 
 const kv = memoryKv();
 const mem = (kv as any).data as Map<string, string>;
-const settings = { ...DEFAULT_SETTINGS, ...MECHANICS, watchlist: PAIRS, metaMinSamples: 30, ignoreFrom: 0, ignoreTo: 0 };
+const settings = { ...DEFAULT_SETTINGS, profiles: DEFAULT_SETTINGS.profiles.filter((p) => p.id === '15m'), watchlist: PAIRS, metaMinSamples: 30, ignoreFrom: 0, ignoreTo: 0 };
 await kv.cmd('SET', K.settings, JSON.stringify(settings));
 
 // the main bot already has history (as in production)
@@ -82,12 +86,9 @@ await kv.cmd('SET', PK('15m').cursor, JSON.stringify(Object.fromEntries(PAIRS.ma
 
 const deps = { kv, klines, send, now: () => NOW };
 const rep = await runScan(deps);
-const j15 = await recent(kv, '15m');
+const j15 = JSON.parse(mem.get(PK('15m').journal) ?? '[]') as JournalEntry[];
 ok(!rep.skipped && rep.profiles?.['15m']?.processed.length === 3, `15m bot scanned all pairs (${rep.profiles?.['15m']?.processed.length ?? 0})`);
-{
-  const m = await recent(kv);
-  ok(m.length === 1 && JSON.stringify(m[0]) === JSON.stringify(JSON.parse(mainJournal)[0]) && mem.get(K.model) === mainModel, "the main 5m bot's trades and model are unchanged (its closed trade was only filed away)");
-}
+ok(mem.get(K.journal) === mainJournal && mem.get(K.model) === mainModel, 'main 5m journal and model are byte-for-byte unchanged');
 ok(j15.length > 0, `15m bot found its own setups (${j15.length})`);
 ok(j15.every((e) => e.signal.ltf === '15m' && e.signal.htf === '4h'), 'every 15m journal entry is a 15m / 4h trade');
 ok(!calls.includes('5m') && calls.includes('15m') && calls.includes('4h'), 'only 15m / 4h candles were fetched while the main bot was up to date');
@@ -101,7 +102,7 @@ NOW += 5 * 60_000;
 const rep2 = await runScan(deps);
 ok(rep2.processed.length === 3 && !(rep2.profiles?.['15m']?.processed.length), 'between 15m closes only the 5m bot scans');
 ok(!calls.includes('15m'), 'no 15m candles fetched before the 15m candle closes');
-const jMain = await recent(kv);
+const jMain = JSON.parse(mem.get(K.journal)!) as JournalEntry[];
 ok(jMain.every((e) => e.signal.ltf === '5m'), '15m entries never enter the 5m journal');
 
 // learning stays separate
@@ -148,14 +149,14 @@ ok(active15 <= settings.maxOpenTrades, `15m bot respects max open trades on its 
   const state = await import('../api/state');
   const rq = (path: string, method = 'GET', body?: unknown) => new Request(`https://app.test${path}`, { method, headers: { 'content-type': 'application/json', 'x-app-key': 'pw' }, body: body === undefined ? undefined : JSON.stringify(body) });
   let r: any = await (await state.GET(rq('/api/state?profile=15m'))).json();
-  ok(r.profile === '15m' && r.journal.length === (await recent(kv, '15m')).length && r.journal.length > 0 && r.journal.every((e: JournalEntry) => e.signal.ltf === '15m'), 'GET /api/state?profile=15m returns the 15m journal');
+  ok(r.profile === '15m' && r.journal.length === JSON.parse(mem.get(PK('15m').journal)!).length && r.journal.every((e: JournalEntry) => e.signal.ltf === '15m'), 'GET /api/state?profile=15m returns the 15m journal');
   r = await (await state.GET(rq('/api/state'))).json();
   ok(r.profile === 'main' && r.journal.every((e: JournalEntry) => e.signal.ltf === '5m'), 'GET /api/state without a profile returns the main journal (old app keeps working)');
   r = await (await state.GET(rq('/api/state?profile=nope'))).json();
   ok(r.profile === 'main', 'unknown profile falls back to the main bot');
-  const mainBefore = JSON.stringify(await recent(kv));
+  const mainBefore = mem.get(K.journal);
   r = await (await state.POST(rq('/api/state', 'POST', { action: 'clear', profile: '15m' }))).json();
-  ok(r.ok && (await recent(kv, '15m')).length === 0 && JSON.stringify(await recent(kv)) === mainBefore, 'clearing the 15m journal leaves the main journal alone');
+  ok(r.ok && JSON.parse(mem.get(PK('15m').journal)!).length === 0 && mem.get(K.journal) === mainBefore, 'clearing the 15m journal leaves the main journal alone');
   (globalThis as any).fetch = real;
 }
 
@@ -172,7 +173,7 @@ ok(active15 <= settings.maxOpenTrades, `15m bot respects max open trades on its 
 {
   const akv = memoryKv();
   const amem = (akv as any).data as Map<string, string>;
-  const s0 = { ...DEFAULT_SETTINGS, ...MECHANICS, watchlist: PAIRS, ignoreFrom: 0, ignoreTo: 0 };
+  const s0 = { ...DEFAULT_SETTINGS, profiles: DEFAULT_SETTINGS.profiles.filter((p) => p.id === '15m'), watchlist: PAIRS, ignoreFrom: 0, ignoreTo: 0 };
   await akv.cmd('SET', K.settings, JSON.stringify(s0));
   await akv.cmd('SET', K.agent, JSON.stringify({ runs: [{ at: 1, trigger: 'cron', decision: 'kept', summary: 'main run', notes: [] }], lastChange: null, paused: null, keptStreak: 0, noGain: 0 }));
   const end = market.AAAUSDT['5m'][market.AAAUSDT['5m'].length - 1].t;

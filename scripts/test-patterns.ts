@@ -127,14 +127,10 @@ for (const f of FIX) {
   const by: Record<string, number> = {};
   for (const t of bt.trades) by[t.entry.signal.strategy] = (by[t.entry.signal.strategy] ?? 0) + 1;
   console.log('  backtest trades by playbook:', JSON.stringify(by));
-  const patterned = bt.trades.filter((t) => t.entry.signal.pattern);
-  ok(Object.keys(by).length >= 4 && patterned.length > 0, `new playbooks produce trades alongside the original ones (${patterned.length} pattern trades)`);
-  ok(bt.trades.every((t) => t.entry.signal.estLossUsd <= DEFAULT_SETTINGS.maxLossUsd + 1e-9), 'every trade, pattern ones included, respects the loss cap');
-  ok(patterned.every((t) => t.entry.signal.scenario.length > 200 && !/undefined|NaN/.test(t.entry.signal.scenario)), 'every pattern trade has a full written plan');
-  const chartOnes = patterned.filter((t) => t.entry.signal.strategy.startsWith('CHART_'));
-  ok(chartOnes.every((t) => t.entry.signal.patternTf === '1h' && (t.entry.signal.drawing?.lines.length ?? 0) >= 2), `chart patterns are read on the 1h chart and carry their drawing (${chartOnes.length})`);
-  const ex = chartOnes[0] ?? patterned[0];
-  if (ex) console.log('\n  example plan:', ex.entry.signal.scenario, '\n');
+  ok(bt.trades.length > 20 && Object.keys(by).length === 1 && by.EMA9_VWAP_CONFLUENCE === bt.trades.length, `backtest runs exclusively on EMA9_VWAP_CONFLUENCE (${bt.trades.length} trades)`);
+  ok(bt.trades.every((t) => (t.entry.signal.plannedRiskUsd ?? t.entry.signal.estLossUsd) <= DEFAULT_SETTINGS.pine.riskUsd + 1e-9), 'every trade respects the $1.70 planned loss cap');
+  ok(bt.trades.every((t) => t.entry.signal.scenario.length > 100 && !/undefined|NaN/.test(t.entry.signal.scenario)), 'every trade has a full written plan');
+  if (bt.trades[0]) console.log('\n  example plan:', bt.trades[0].entry.signal.scenario, '\n');
 }
 
 console.log(fails ? `\n${fails} FAILED` : '\nAll pattern checks passed');

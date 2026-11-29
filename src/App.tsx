@@ -21,12 +21,12 @@ import { Backtest } from './components/Backtest';
 import { Journal } from './components/Journal';
 import { Settings as SettingsPage } from './components/Settings';
 import { BotSwitch, Compare } from './components/Compare';
-import { Results } from './components/Results';
 import { useProfiles } from './lib/useProfiles';
 import { MAIN } from './engine/profiles';
+import { CHART_TIMEFRAMES } from './engine/time';
 
-type Tab = 'live' | 'trades' | 'results' | 'journal' | 'learn' | 'backtest' | 'settings';
-const TAB_LABEL: Record<Tab, string> = { live: 'Live', trades: 'Trades', results: 'Results', journal: 'AI & journal', learn: 'Learn', backtest: 'Backtest', settings: 'Settings' };
+type Tab = 'live' | 'trades' | 'journal' | 'learn' | 'backtest' | 'settings';
+const TAB_LABEL: Record<Tab, string> = { live: 'Live', trades: 'Trades', journal: 'AI & journal', learn: 'Learn', backtest: 'Backtest', settings: 'Settings' };
 
 export default function App() {
   const [settings, setSettings] = useState<Settings>(loadSettings);
@@ -39,7 +39,7 @@ export default function App() {
   const vset = vs.settings;
   const [tab, setTab] = useState<Tab>(() => (new URLSearchParams(location.search).get('tab') === 'agent' ? 'journal' : 'live'));
   const [symbol, setSymbol] = useState(settings.watchlist[0] ?? 'BTCUSDT');
-  const [tfSel, setTfSel] = useState<'ltf' | 'htf'>('ltf');
+  const [chartTf, setChartTf] = useState<string>(vset.ltf);
   const [selId, setSelId] = useState<string | null>(null);
   const [alertsOn, setAlertsOn] = useState(typeof Notification !== 'undefined' && Notification.permission === 'granted');
 
@@ -118,7 +118,7 @@ export default function App() {
     setTab('live');
     setSymbol(e.signal.symbol);
     setSelId(e.signal.id);
-    setTfSel('ltf');
+    setChartTf(e.signal.ltf || vset.ltf);
     setWantSig(null);
     if (location.search) history.replaceState(null, '', '/');
   }, [wantSig, scanner.version, vs.version]);
@@ -136,7 +136,7 @@ export default function App() {
     setSelId(e.signal.id);
     // chart patterns are shown on the timeframe they were read on; older trades also need the longer history
     const old = Date.now() - e.signal.time > 30 * 60 * 60 * 1000;
-    setTfSel(e.signal.patternTf === vset.htf || old ? 'htf' : 'ltf');
+    setChartTf(e.signal.patternTf === vset.htf || old ? vset.htf : (e.signal.ltf || vset.ltf));
     window.scrollTo(0, 0);
   };
   const openLearn = (id: string) => {
@@ -156,12 +156,18 @@ export default function App() {
       const n = active[active.length - 1];
       setSelId(n.signal.id);
       setSymbol(n.signal.symbol);
-      setTfSel('ltf');
+      setChartTf(n.signal.ltf || vset.ltf);
     }
     prevCount.current = active.length;
   }, [active.length]);
 
-  const interval = tfSel === 'ltf' ? vset.ltf : vset.htf;
+  const chartTfList = useMemo(() => {
+    const out: string[] = [...CHART_TIMEFRAMES];
+    if (!out.includes(vset.ltf)) out.push(vset.ltf);
+    if (!out.includes(vset.htf)) out.push(vset.htf);
+    return out;
+  }, [vset.ltf, vset.htf]);
+  const interval = chartTf || vset.ltf;
   const scanned = settings.watchlist.includes(symbol);
   // the live scanner streams the main bot's timeframes; other timeframes are loaded for the chart
   const streamed = scanned && (interval === settings.ltf || interval === settings.htf);
@@ -187,7 +193,9 @@ export default function App() {
       <header>
         <div className="row gap">
           <strong className="brand">Signal Terminal</strong>
-          <span className="muted small hide-m">{vset.htf} regime · {vset.ltf} execution · ${settings.maxLossUsd} max loss</span>
+          <span className="muted small hide-m">
+            {vset.htf} / {vset.ltf} · ${(vset.pine?.riskUsd ?? settings.maxLossUsd).toFixed(2)} risk / ${(vset.pine?.rewardUsd ?? 2.5).toFixed(2)} TP · EMA9 VWAP Confluence
+          </span>
         </div>
         <nav>
           {(Object.keys(TAB_LABEL) as Tab[]).map((t) => (
@@ -215,8 +223,17 @@ export default function App() {
         </div>
       )}
       {srv.mode === 'on' && srv.info?.status.lastError && <div className="banner">Server scan problem: {srv.info.status.lastError}</div>}
-      {(tab === 'live' || tab === 'trades' || tab === 'results' || tab === 'journal') && (
-        <BotSwitch bots={prof.bots} value={prof.viewId} onChange={(id) => { prof.setView(id); setSelId(null); setTfSel('ltf'); }} />
+      {(tab === 'live' || tab === 'trades' || tab === 'journal') && (
+        <BotSwitch
+          bots={prof.bots}
+          value={prof.viewId}
+          onChange={(id) => {
+            prof.setView(id);
+            setSelId(null);
+            const picked = prof.bots.find((b) => b.id === id);
+            if (picked) setChartTf(picked.ltf);
+          }}
+        />
       )}
 
       {tab === 'live' && (
@@ -249,9 +266,10 @@ export default function App() {
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M3 17l5-6 4 3 5-7 4 4" /><path d="M3 21h18" /></svg>
                   Indicators{inds.length ? ` (${inds.length})` : ''}
                 </button>
-                <div className="seg">
-                  <button className={tfSel === 'ltf' ? 'on' : ''} onClick={() => setTfSel('ltf')}>{vset.ltf}</button>
-                  <button className={tfSel === 'htf' ? 'on' : ''} onClick={() => setTfSel('htf')}>{vset.htf}</button>
+                <div className="seg" role="group" aria-label="Chart timeframe">
+                  {chartTfList.map((tf) => (
+                    <button key={tf} className={interval === tf ? 'on' : ''} onClick={() => setChartTf(tf)}>{tf}</button>
+                  ))}
                 </div>
               </div>
             </div>
@@ -268,9 +286,9 @@ export default function App() {
               {candles.length === 0 && <div className="overlay muted">Loading {symbol}…</div>}
               <Chart symbol={symbol} interval={interval} candles={candles} entries={symEntries} selected={selected} indicators={inds} onEditIndicator={(id) => setIndMenu({ focus: id })} />
             </div>
-            {selected ? <SignalCard entry={selected} selected full review={{ settings: vset, health: vs.health }} took={{ mark: scanner.took[selected.signal.id]?.[0], set: (m) => void scanner.markTook(selected.signal.id, m) }} /> : (
+            {selected ? <SignalCard entry={selected} selected full review={{ settings: vset, health: vs.health }} /> : (
               <div className="card muted small">
-                Waiting for a confirmed setup. Signals only fire on a <b>closed</b> {vset.ltf} candle, and only for the playbook that matches the current {vset.htf} regime. Select a signal from the list to see its levels and reasoning.
+                Waiting for a confirmed EMA9 VWAP Confluence setup. Signals only fire on a <b>closed</b> {vset.ltf} candle when EMA9 crosses Session VWAP (ohlc4) and all 7 confirmations align. Select a signal from the list to see its levels and reasoning.
               </div>
             )}
           </section>
@@ -279,13 +297,12 @@ export default function App() {
             <div className="label" style={{ padding: '4px 4px 8px' }}>Signals ({feed.length})</div>
             {feed.length === 0 && <div className="card muted small">No signals yet. A quiet scanner is normal: the filters are strict on purpose.</div>}
             {feed.map((e) => (
-              <SignalCard key={e.signal.id} entry={e} selected={e.signal.id === selId} onSelect={() => { setSelId(e.signal.id); setSymbol(e.signal.symbol); setTfSel('ltf'); }} />
+              <SignalCard key={e.signal.id} entry={e} selected={e.signal.id === selId} onSelect={() => { setSelId(e.signal.id); setSymbol(e.signal.symbol); setChartTf(e.signal.ltf || vset.ltf); }} />
             ))}
           </section>
         </main>
       )}
       {tab === 'backtest' && <Backtest scanner={scanner} onImport={(id, entries) => (id === MAIN ? scanner.importTrades(entries) : void prof.feedOf(id)?.action({ action: 'import', entries, seed: true }))} />}
-      {tab === 'results' && <Results scanner={vs} onShow={showTrade} took={scanner.took} />}
       {tab === 'trades' && <Trades scanner={vs} settings={vset} onShow={showTrade} onLearn={openLearn} />}
       {tab === 'learn' && <Learn focus={learnId} onFocus={setLearnId} />}
       {tab === 'journal' && (

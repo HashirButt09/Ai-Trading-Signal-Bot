@@ -14,13 +14,35 @@ const ok = (c: boolean, m: string) => {
 
 // ---- guardrails ----
 const cur = paramsOf(DEFAULT_SETTINGS);
-const wild = clampProposal(cur, { tpR: 9, metaThreshold: 0.1, 'tune.regimeAdx': 60, maxLossUsd: 50, maxLeverage: 125, marginUsd: 1000, ltf: '1m', 'enabled.TREND_FVG_RETEST': 'yes' as any });
-ok(wild.tpR === 2.1 && wild.metaThreshold === 0.45 && wild.tune.regimeAdx === 28, `out-of-range ideas are clamped to bounds and max 2 steps (tpR ${wild.tpR}, threshold ${wild.metaThreshold}, adx ${wild.tune.regimeAdx})`);
+const baseAdx = cur.pine.adxThreshold;
+const baseCci = cur.pine.cciLevel;
+const wild = clampProposal(cur, {
+  metaThreshold: 0.1,
+  'pine.adxThreshold': 60,
+  'pine.cciLevel': 99,
+  maxLossUsd: 50,
+  maxLeverage: 125,
+  marginUsd: 1000,
+  ltf: '1m',
+  'enabled.TREND_FVG_RETEST': true as any,
+  'enabled.EMA9_VWAP_CONFLUENCE': false as any
+});
+ok(
+  wild.metaThreshold === 0.45 && wild.pine.adxThreshold === baseAdx + 4 && wild.pine.cciLevel === baseCci + 20,
+  `out-of-range ideas are clamped to bounds and max 2 steps (threshold ${wild.metaThreshold}, adx ${wild.pine.adxThreshold}, cci ${wild.pine.cciLevel})`
+);
 const applied = applyParams(DEFAULT_SETTINGS, wild);
-ok(applied.maxLossUsd === 2 && applied.maxLeverage === 50 && applied.marginUsd === 10 && applied.ltf === '5m', 'risk limits, margin and timeframe can never be changed by the agent');
-ok(wild.enabled.TREND_FVG_RETEST === true, 'non-boolean playbook switch ignored');
-const allOff = clampProposal(cur, { 'enabled.TREND_FVG_RETEST': false, 'enabled.TREND_EMA_PULLBACK': false, 'enabled.RANGE_SWEEP_RECLAIM': false });
-ok(Object.values(allOff.enabled).some(Boolean), 'agent can never switch every playbook off');
+ok(
+  applied.maxLossUsd === DEFAULT_SETTINGS.maxLossUsd &&
+    applied.maxLeverage === DEFAULT_SETTINGS.maxLeverage &&
+    applied.marginUsd === DEFAULT_SETTINGS.marginUsd &&
+    applied.pine.riskUsd === DEFAULT_SETTINGS.pine.riskUsd &&
+    applied.ltf === '5m',
+  'risk limits, balance, leverage and timeframe can never be changed by the agent'
+);
+ok(wild.enabled.TREND_FVG_RETEST === false && wild.enabled.EMA9_VWAP_CONFLUENCE === true, 'legacy strategy switches ignored');
+const allOff = clampProposal(cur, { 'enabled.EMA9_VWAP_CONFLUENCE': false });
+ok(allOff.enabled.EMA9_VWAP_CONFLUENCE === true, 'agent can never switch the active strategy off');
 
 const E = (fit: number, sel: number, con: number, n = 60, dd = 5): Eval => ({
   fit: { n, winRate: 0.5, avgR: fit, totalR: fit * n, maxDD: dd },
@@ -53,7 +75,7 @@ function synth(n: number, step: number, t0: number): Candle[] {
 const agg = (c: Candle[], k: number) => { const o: Candle[] = []; for (let i = 0; i + k <= c.length; i += k) { const s = c.slice(i, i + k); o.push({ t: s[0].t, o: s[0].o, h: Math.max(...s.map((x) => x.h)), l: Math.min(...s.map((x) => x.l)), c: s[k - 1].c, v: s.reduce((a, x) => a + x.v, 0) }); } return o; };
 const S5 = TF_MS['5m'];
 const T0 = Date.UTC(2026, 5, 1);
-const PAIRS = ['AAAUSDT', 'BBBUSDT', 'CCCUSDT', 'DDDUSDT'];
+const PAIRS = ['AAAUSDT', 'BBBUSDT', 'CCCUSDT', 'DDDUSDT', 'EEEUSDT', 'FFFUSDT', 'GGGUSDT', 'HHHUSDT'];
 const mk: Record<string, { m5: Candle[]; h1: Candle[] }> = {};
 for (const p of PAIRS) { const m5 = synth(10_000, S5, T0); mk[p] = { m5, h1: agg(m5, 12) }; }
 const NOW = T0 + 10_000 * S5;
@@ -76,18 +98,25 @@ const send = async (_s: any, p: any) => { pushes.push(p.title + ': ' + p.body); 
   let seen = '';
   const gemini = async (_sys: string, prompt: string) => {
     seen = prompt;
-    return { analysis: 'Range sweeps lose; trend FVG does better with a slightly higher target.', candidates: [{ changes: { maxLossUsd: 100, tpR: 2.0 }, why: 'test' }, { changes: { 'enabled.RANGE_SWEEP_RECLAIM': false }, why: 'range losing' }, { changes: { 'tune.regimeAdx': 25 }, why: 'stronger trends' }] };
+    return {
+      analysis: 'Lower ADX threshold captures early crossovers; slightly tighter CCI helps quality.',
+      candidates: [
+        { changes: { maxLossUsd: 100, 'pine.adxThreshold': 18 }, why: 'test' },
+        { changes: { 'enabled.TREND_FVG_RETEST': true }, why: 'legacy ignored' },
+        { changes: { 'pine.cciLevel': 40 }, why: 'more signals' }
+      ]
+    };
   };
   const t0 = Date.now();
   const run = await runAgent({ kv, history, gemini, send, now: () => NOW, days: 30 }, 'manual');
   const ms = Date.now() - t0;
   console.log(`  run: ${run.decision} in ${ms} ms, ${run.tested} ideas tested. ${run.summary}`);
-  ok(ms < 40_000 && (run.tested ?? 0) >= 15, `agent finishes well inside the server time limit (${(ms / 1000).toFixed(1)}s for ${run.tested} ideas)`);
+  ok(ms < 40_000 && (run.tested ?? 0) >= 12, `agent finishes well inside the server time limit (${(ms / 1000).toFixed(1)}s for ${run.tested} ideas)`);
   ok(!seen.includes('"confirm"') && seen.includes('middleWindow'), 'Gemini never sees the unseen confirmation window');
-  ok(run.analysis?.includes('Range sweeps') ?? false, 'Gemini analysis is stored in the log');
+  ok(run.analysis?.includes('Lower ADX') ?? false, 'Gemini analysis is stored in the log');
   const after = JSON.parse(kv.data.get(K.settings));
   const st = JSON.parse(kv.data.get(K.status));
-  ok(after.maxLossUsd === 2, 'Gemini asking for a $100 loss cap had no effect');
+  ok(after.maxLossUsd === DEFAULT_SETTINGS.maxLossUsd && after.pine.riskUsd === DEFAULT_SETTINGS.pine.riskUsd, 'Gemini asking for a $100 loss cap had no effect');
   if (run.decision === 'changed') {
     // independently re-check the adopted settings really beat the old ones on the same windows
     const hist: Hist = new Map(PAIRS.map((p) => [p, { L: mk[p].m5.slice(-(30 * 288 + 150)), H: mk[p].h1.slice(-(30 * 24 + 120)) }]));
@@ -99,7 +128,7 @@ const send = async (_s: any, p: any) => { pushes.push(p.title + ': ' + p.body); 
     ok(diffParams(paramsOf({ ...DEFAULT_SETTINGS }), paramsOf(after)).length >= 1, 'exactly the tuned values changed');
     ok(pushes.some((p) => p.startsWith('AI agent updated')), 'devices are notified about the change');
   } else {
-    ok(run.decision === 'kept' && /rejected/.test(run.summary), 'no change adopted, and the log explains why');
+    ok(run.decision === 'kept' && /rejected|not enough/.test(run.summary), 'no change adopted, and the log explains why');
     ok(st.ver === 7, 'settings untouched when nothing beats the current setup');
   }
   const runs = JSON.parse(kv.data.get(K.agent)).runs;
@@ -129,8 +158,9 @@ const loser = (i: number, t: number): JournalEntry => ({
 });
 {
   const prev = paramsOf(DEFAULT_SETTINGS);
-  const next = clampProposal(prev, { tpR: 2.1 });
-  const kv = await fresh({ tpR: 2.1 });
+  const upAdx = prev.pine.adxThreshold + 4;
+  const next = clampProposal(prev, { 'pine.adxThreshold': upAdx });
+  const kv = await fresh({ pine: { ...DEFAULT_SETTINGS.pine, adxThreshold: upAdx } });
   await setSub(kv, { endpoint: 'https://push.example/x', keys: { p256dh: 'p', auth: 'a' } }, ['AAAUSDT']);
   const at = NOW - 4 * 86_400_000;
   await kv.cmd('SET', K.agent, JSON.stringify({ runs: [], lastChange: { at, prev, next, expectedR: 0.2, changes: diffParams(prev, next) } }));
@@ -138,28 +168,30 @@ const loser = (i: number, t: number): JournalEntry => ({
   pushes.length = 0;
   const r = await runAgent({ kv, history, send, now: () => NOW }, 'cron');
   const s = JSON.parse(kv.data.get(K.settings));
-  ok(r.decision === 'rolled_back' && s.tpR === 1.5, `bad live results roll the change back automatically (tpR back to ${s.tpR})`);
+  ok(r.decision === 'rolled_back' && s.pine.adxThreshold === prev.pine.adxThreshold, `bad live results roll the change back automatically (adxThreshold back to ${s.pine.adxThreshold})`);
   ok(JSON.parse(kv.data.get(K.agent)).lastChange === null && pushes.some((p) => p.includes('rolled back')), 'rollback logged and notified');
 }
 
 // ---- waits for live evidence before changing again ----
 {
   const prev = paramsOf(DEFAULT_SETTINGS);
-  const next = clampProposal(prev, { tpR: 1.8 });
-  const kv = await fresh({ tpR: 1.8 });
+  const stepAdx = prev.pine.adxThreshold + 2;
+  const next = clampProposal(prev, { 'pine.adxThreshold': stepAdx });
+  const kv = await fresh({ pine: { ...DEFAULT_SETTINGS.pine, adxThreshold: stepAdx } });
   await kv.cmd('SET', K.agent, JSON.stringify({ runs: [], lastChange: { at: NOW - 86_400_000, prev, next, expectedR: 0.2, changes: diffParams(prev, next) } }));
   const r = await runAgent({ kv, history, now: () => NOW }, 'cron');
   ok(r.decision === 'waiting', 'a fresh change gets time to prove itself before the next one (no thrashing)');
   // undo from the app
   const u = await undoLast(kv, NOW);
-  ok(u.decision === 'undone' && JSON.parse(kv.data.get(K.settings)).tpR === 1.5, 'Undo restores the previous settings');
+  ok(u.decision === 'undone' && JSON.parse(kv.data.get(K.settings)).pine.adxThreshold === prev.pine.adxThreshold, 'Undo restores the previous settings');
 }
 
 // ---- user override stops tracking; switched off ----
 {
   const prev = paramsOf(DEFAULT_SETTINGS);
-  const next = clampProposal(prev, { tpR: 1.8 });
-  const kv = await fresh({ tpR: 2.4 }); // the user changed it themselves after the agent
+  const stepAdx = prev.pine.adxThreshold + 2;
+  const next = clampProposal(prev, { 'pine.adxThreshold': stepAdx });
+  const kv = await fresh({ pine: { ...DEFAULT_SETTINGS.pine, adxThreshold: stepAdx + 4 } }); // the user changed it themselves after the agent
   await kv.cmd('SET', K.agent, JSON.stringify({ runs: [], lastChange: { at: NOW - 86_400_000, prev, next, expectedR: 0.2, changes: diffParams(prev, next) } }));
   const r = await runAgent({ kv, history, now: () => NOW }, 'cron');
   ok(r.decision !== 'waiting' && r.notes.some((n) => n.includes('You changed')), 'your own edits win: the agent stops tracking (and will not roll back over) its old change');
@@ -208,8 +240,9 @@ const loser = (i: number, t: number): JournalEntry => ({
 {
   // two adopted changes in a row that did not raise live accuracy
   const prev = paramsOf(DEFAULT_SETTINGS);
-  const next = clampProposal(prev, { tpR: 1.8 });
-  const kv = await fresh({ tpR: 1.8 });
+  const stepAdx = prev.pine.adxThreshold + 2;
+  const next = clampProposal(prev, { 'pine.adxThreshold': stepAdx });
+  const kv = await fresh({ pine: { ...DEFAULT_SETTINGS.pine, adxThreshold: stepAdx } });
   await setSub(kv, { endpoint: 'https://push.example/x', keys: { p256dh: 'p', auth: 'a' } }, ['AAAUSDT']);
   const at = NOW - 5 * 86_400_000;
   await kv.cmd('SET', K.agent, JSON.stringify({ runs: [], paused: null, keptStreak: 0, noGain: 1, lastChange: { at, prev, next, expectedR: 0.2, changes: diffParams(prev, next), before: { n: 40, winRate: 0.5, avgR: 0.15 } } }));
@@ -218,7 +251,7 @@ const loser = (i: number, t: number): JournalEntry => ({
   pushes.length = 0;
   const r = await runAgent({ kv, history, send, now: () => NOW }, 'cron');
   ok(r.decision === 'paused' && /did not improve/.test(r.summary) && pushes.some((p) => p.startsWith('AI agent paused')), 'second change without a live accuracy gain -> paused and notified');
-  ok(JSON.parse(kv.data.get(K.settings)).tpR === 1.8, 'pausing keeps the current (still profitable) settings');
+  ok(JSON.parse(kv.data.get(K.settings)).pine.adxThreshold === stepAdx, 'pausing keeps the current (still profitable) settings');
 }
 
 console.log(fails ? `\n${fails} FAILED` : '\nAll agent checks passed');

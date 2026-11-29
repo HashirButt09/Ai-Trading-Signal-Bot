@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS, migrateSettings, normalizeSymbol, type JournalEntry, type Settings } from '../engine/types';
+import { cleanPineConfig, DEFAULT_SETTINGS, migrateSettings, normalizeSymbol, onlyConfluenceEnabled, type JournalEntry, type Settings } from '../engine/types';
 import type { MetaModel } from '../engine/meta';
 
 const K_SETTINGS = 'st.settings.v1';
@@ -28,7 +28,7 @@ export function loadSettings(): Settings {
   const isOld8 = s.watchlist && s.watchlist.length === 8 && old8.every((x) => s.watchlist!.includes(x));
   const raw = !s.watchlist || isOld8 || s.watchlist.length < 5 ? [...DEFAULT_SETTINGS.watchlist] : s.watchlist;
   const watchlist = [...new Set(raw.map(normalizeSymbol))];
-  return { ...DEFAULT_SETTINGS, ...s, watchlist, enabled: { ...DEFAULT_SETTINGS.enabled, ...(s.enabled ?? {}) }, tune: { ...DEFAULT_SETTINGS.tune, ...(s.tune ?? {}) } };
+  return { ...DEFAULT_SETTINGS, ...s, watchlist, enabled: onlyConfluenceEnabled(), tune: { ...DEFAULT_SETTINGS.tune, ...(s.tune ?? {}) }, pine: cleanPineConfig(s.pine) };
 }
 export const saveSettings = (s: Settings) => write(K_SETTINGS, { ...s, watchlist: [...new Set(s.watchlist.map(normalizeSymbol))] });
 

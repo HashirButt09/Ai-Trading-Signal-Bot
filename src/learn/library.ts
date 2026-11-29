@@ -400,6 +400,15 @@ export const LIBRARY: Entry[] = [
 
   // ---------------- this bot ----------------
   {
+    id: 'EMA9_VWAP_CONFLUENCE', cat: 'bot', title: 'Playbook: EMA9 VWAP Confluence',
+    summary: 'Exclusive strategy: trade EMA 9 / Session VWAP crossovers when RSI, Stoch RSI, CCI, KDJ, ADX/DMI and EMA slope all confirm.',
+    identify: 'EMA 9 crosses above (long) or below (short) the daily Session VWAP (ohlc4). Within the confirmation window (default 2 bars), EMA slope, RSI (>55 / <45), Stoch RSI (K vs D and 50), CCI (±50), KDJ (K/J vs D) and ADX (>20 with DI alignment) must all agree.',
+    meaning: 'Crossovers alone chop in sideways markets; requiring all 7 momentum and directional-strength checks filters for clean directional impulse.',
+    trade: 'Entry on the closed confirmation candle. Stop loss = 1.5x ATR(14). Position quantity is sized so planned stop loss stays at or below $1.70 (within 10x max leverage on $100 account balance), and take profit is placed at fixed $2.50 reward.',
+    pitfalls: 'Wait for candle close so indicators do not repaint, and never trade the same crossover twice.',
+    related: ['ema', 'vwap', 'rsi', 'adx', 'atr']
+  },
+  {
     id: 'TREND_FVG_RETEST', cat: 'bot', title: 'Playbook: Trend FVG Retest',
     summary: 'In a trend, buy (or sell) the first return into a fresh Fair Value Gap.',
     identify: 'Higher timeframe trending (ADX above the trend level, price and 50 EMA moving together). On the execution chart, a strong displacement candle with volume leaves an FVG; price returns into it for the first time and closes back out in the trend direction, in the discount (longs) or premium (shorts) half of the recent range.',
@@ -425,123 +434,6 @@ export const LIBRARY: Entry[] = [
     trade: 'Entry at the reclaim close, stop beyond the sweep extreme, target the range midpoint.',
     pitfalls: 'If ADX is rising and price holds outside, it is a real breakout; the playbook only fires in a range regime for that reason.',
     related: ['liquidity_sweep', 'range', 'rectangle']
-  },
-  {
-    id: 'BREAK_RETEST', cat: 'bot', title: 'Playbook: Break & Retest (learning mode)',
-    summary: 'A level that held price for a while breaks with volume; price comes back to it and it holds from the other side.',
-    identify: 'The highest high (or lowest low) of roughly the last 70 candles, ignoring the last 12. A candle closes beyond it on at least 1.2x average volume, price moves at least half an ATR away without closing back through, then returns to within 0.3 ATR of the level and closes away from it in the breakout direction.',
-    meaning: 'Traders who missed the breakout and those who were stopped out both act at the old level, so old resistance becomes support (or the reverse).',
-    trade: 'Entry at the close of the reaction candle, stop 0.3 ATR beyond the level or the candle extreme, target your trend R multiple. Not taken against the higher-timeframe trend.',
-    pitfalls: 'A deep return that closes back through the level is a failed breakout, not a retest. New: tracked silently until it proves itself on your own trades.',
-    related: ['break_retest', 'support_resistance', 'volume']
-  },
-  {
-    id: 'VWAP_RECLAIM', cat: 'bot', title: 'Playbook: VWAP Reclaim / Reject (learning mode)',
-    summary: 'Price spends a while on the wrong side of today\u2019s VWAP, then closes back over it with volume (or loses it again).',
-    identify: 'At least 3 of the last 4 candles closed below the daily VWAP (above it for shorts), at least an hour into the UTC day; the trigger candle closes 0.1 ATR beyond VWAP in the trade direction on at least 1.2x average volume.',
-    meaning: 'VWAP is the average price everyone paid today. Getting back above it puts the average buyer back in profit, which tends to bring more buying.',
-    trade: 'Entry at the close, stop beyond the extreme of the last 4 candles plus 0.2 ATR, target your trend R multiple. Not taken against the higher-timeframe trend.',
-    pitfalls: 'In a strong trend price can cross VWAP many times in a row without follow-through. New: tracked silently until it proves itself.',
-    related: ['vwap', 'volume', 'sessions']
-  },
-  {
-    id: 'ORDER_BLOCK', cat: 'bot', title: 'Playbook: Order Block Retest (learning mode)',
-    summary: 'In a trend, the last opposite candle before a strong move that broke structure is retested for the first time.',
-    identify: 'Higher timeframe trending. A candle with a body of at least 1.5 ATR closes beyond the extreme of the 10 candles before it; the last opposite-coloured candle just before it is the order block. Price returns into the block for the first time and closes back out in the trend direction.',
-    meaning: 'The block is where larger orders were placed before the move; on the first return, unfilled orders there often defend it.',
-    trade: 'Entry at the reaction close, stop 0.2 ATR beyond the far side of the block, target your trend R multiple.',
-    pitfalls: 'Only the first return counts; a block that has been traded through is spent. New: tracked silently until it proves itself.',
-    related: ['order_block', 'bos_choch', 'trend_structure']
-  },
-  {
-    id: 'BB_SQUEEZE', cat: 'bot', title: 'Playbook: Bollinger Squeeze Breakout (learning mode)',
-    summary: 'The bands are the narrowest in 100 candles, then a strong candle closes outside them with volume.',
-    identify: 'Band width (4 standard deviations divided by the 20 SMA) on the previous candle within 10% of its 100-candle low. The trigger candle has a body of at least 60% of its range, volume at least 1.5x average, and closes beyond the band.',
-    meaning: 'Quiet markets do not stay quiet: very low volatility is usually followed by a strong move, and the first strong close outside the band shows its direction.',
-    trade: 'Entry at the close, stop just beyond the middle band (20 SMA) or the candle extreme, target your trend R multiple. Not taken against the higher-timeframe trend.',
-    pitfalls: 'The first break is sometimes a fake-out that snaps back inside the bands. New: tracked silently until it proves itself.',
-    related: ['bollinger', 'atr', 'volume']
-  },
-  {
-    id: 'DAY_SWEEP', cat: 'bot', title: 'Playbook: Previous Day High/Low Sweep (learning mode)',
-    summary: 'Price takes yesterday\u2019s high (or low), where many stops sit, then closes back inside.',
-    identify: 'Yesterday\u2019s UTC high and low, at least 2 ATR apart. One of the last 3 candles goes beyond the level, the trigger candle closes back inside it in the opposite direction, and the level was not already lost earlier in the day.',
-    meaning: 'Yesterday\u2019s extremes collect stop orders. When they are taken and price cannot continue, the stop hunt is over and price often rotates back into the range.',
-    trade: 'Entry at the close back inside, stop just beyond the sweep extreme, target your trend R multiple. Not taken against the higher-timeframe trend.',
-    pitfalls: 'In a strong trend the break of yesterday\u2019s level is often real. New: tracked silently until it proves itself.',
-    related: ['liquidity_sweep', 'support_resistance', 'RANGE_SWEEP_RECLAIM']
-  },
-  {
-    id: 'FUNDING_FADE', cat: 'bot', title: 'Playbook: Funding & Open Interest Fade (learning mode)',
-    summary: 'One side of the futures market is crowded and paying for it; when price turns against them, fade the crowd.',
-    identify: 'Funding rate of at least +0.05% per 8 hours (crowded longs) or -0.03% or lower (crowded shorts), with open interest up at least 1% in the last hour. The trigger candle closes beyond the 20 EMA and the previous candle\u2019s extreme against the crowd.',
-    meaning: 'Extreme funding means many traders hold the same leveraged bet. If price moves against them, their forced exits push it further.',
-    trade: 'Entry at the close, stop beyond the extreme of the last 6 candles, target your trend R multiple. Uses live data, so it cannot be backtested and only learns from live setups.',
-    pitfalls: 'Crowded trades can stay crowded for days in a strong trend. New: tracked silently until it proves itself.',
-    related: ['leverage_liq', 'liquidity_sweep', 'ema']
-  },
-  {
-    id: 'RSI_DIVERGENCE', cat: 'bot', title: 'Playbook: RSI Divergence at Range Edge (learning mode)',
-    summary: 'At the top (bottom) of the range, price makes a new high (low) that RSI does not confirm, then turns.',
-    identify: 'Price in the top 15% (bottom 15%) of its 100-candle range. The latest candles exceed a confirmed swing 6-40 candles back, while RSI 14 is at least 3 points lower (higher) than at that swing. The trigger candle closes against the move.',
-    meaning: 'Momentum is fading at an extreme: buyers (sellers) are pushing price further with less force each time.',
-    trade: 'Entry at the turn candle\u2019s close, stop beyond the new extreme, target your trend R multiple. Not taken against the higher-timeframe trend.',
-    pitfalls: 'Divergence can repeat several times in a strong trend before price turns. New: tracked silently until it proves itself.',
-    related: ['divergence', 'rsi', 'range']
-  },
-  {
-    id: 'SESSION_ORB', cat: 'bot', title: 'Playbook: Session Opening Range Breakout (learning mode)',
-    summary: 'The first hour after the London (07:00 UTC) or New York (13:30 UTC) open sets a range; trade the first close outside it with volume.',
-    identify: 'Execution candles of 15 minutes or less. The high and low of the first hour after the open (no wider than 4 ATR). Within the next 3 hours, the first candle that closes beyond it by 0.1 ATR on at least 1.5x average volume.',
-    meaning: 'A new session brings new traders and volume; the first range shows where they stand, and a break with volume is often where the day\u2019s move starts.',
-    trade: 'Entry at the breakout close, stop at the middle of the opening range, target your trend R multiple. Not taken against the higher-timeframe trend.',
-    pitfalls: 'Quiet sessions produce fake breakouts that fall back into the range. New: tracked silently until it proves itself.',
-    related: ['sessions', 'break_retest', 'volume']
-  },
-  {
-    id: 'DONCHIAN_BREAKOUT', cat: 'bot', title: 'Playbook: Donchian Trend Breakout (learning mode)',
-    summary: 'In a trend, a close beyond the highest high (lowest low) of the last 55 candles with volume.',
-    identify: 'Higher timeframe trending. The trigger candle closes beyond the 55-candle extreme, the previous candle did not, and volume is at least 1.2x average.',
-    meaning: 'The classic trend-following entry: a new extreme in the trend direction shows the trend is pushing on.',
-    trade: 'Entry at the close, stop 2 ATR away to give the trend room, target your trend R multiple (the exit lab also tests further targets).',
-    pitfalls: 'Many breakouts fail in ranges; that is why it only runs in a trend regime. Works best on slower charts. New: tracked silently until it proves itself.',
-    related: ['trend_structure', 'atr', 'adx']
-  },
-  {
-    id: 'EMA200_BOUNCE', cat: 'bot', title: 'Playbook: EMA 200 Trend Bounce (learning mode)',
-    summary: 'In a trend that has held the 200 EMA, the first pullback that touches it and rejects.',
-    identify: 'Higher timeframe trending. On the execution chart at least 40 of the last 50 closes are on the trend side of the 200 EMA and the 50 EMA is on the same side; no touch of the 200 EMA in the last 20 candles; the trigger candle touches it (within 0.2 ATR) and closes away from it in the trend direction.',
-    meaning: 'The 200 EMA is the line many traders watch for the long-term trend; the first test after a long run often holds.',
-    trade: 'Entry at the rejection close, stop beyond the candle or the EMA plus 0.3 ATR, target your trend R multiple.',
-    pitfalls: 'A close through the 200 EMA is a warning that the trend may be ending. New: tracked silently until it proves itself.',
-    related: ['ema', 'trend_structure', 'TREND_EMA_PULLBACK']
-  },
-  {
-    id: 'SMC_CHOCH_FVG', cat: 'bot', title: 'Playbook: SMC CHoCH + FVG Retest (learning mode)',
-    summary: 'From your SMC Structures and FVG script: after a change of character, the first pullback into a fresh Fair Value Gap in the discount (premium) half of the new structure.',
-    identify: 'Structure breaks are confirmed by a candle close beyond the last structure high or low (BOS continues the trend, CHoCH flips it). Within 40 candles of a CHoCH, price taps an unmitigated FVG of the new direction that sits in the lower half of the structure for longs (upper half for shorts) and closes back out of it.',
-    meaning: 'The CHoCH shows the other side took control; the FVG is the imbalance their move left behind, and the discount zone is where they prefer to add.',
-    trade: 'Entry at the close out of the gap, stop beyond the gap with a small ATR buffer, target the structure extreme when it is 1.2R to 4R away, otherwise your trend R multiple.',
-    pitfalls: 'A CHoCH inside a strong higher-timeframe trend is often just a pullback. New: tracked silently until it proves itself. The same SMC readings (structure direction, CHoCH, position in the range, FVG) are also learned as filters for every other playbook.',
-    related: ['bos_choch', 'fvg', 'premium_discount', 'order_block']
-  },
-  {
-    id: 'CIPHER_B', cat: 'bot', title: 'Playbook: Cipher B Dot + Divergence (learning mode)',
-    summary: 'From VuManChu Cipher B: a WaveTrend buy dot (cross up while oversold) or sell dot (cross down while overbought), backed by a divergence or the money-flow area.',
-    identify: 'WaveTrend with channel 9, average 12, MA 3 (the script defaults). Buy dot: waves cross up with WT2 at or below -53; sell dot: cross down at or above 53. Needs a WaveTrend divergence in the last 8 candles or the RSI+MFI area turning the same way. No buy on a gold dot, as the script advises.',
-    meaning: 'Momentum is stretched and starting to turn; a divergence shows the last push had less force behind it.',
-    trade: 'Entry at the close of a candle in the signal\u2019s direction, stop beyond the extreme of the last 6 candles, target your trend R multiple. Not taken against the higher-timeframe trend.',
-    pitfalls: 'Oscillator dots fire often in strong trends and get run over; the regime rule and the learning filters are there for that. Also used as a filter (WaveTrend level, last dot, money flow) for every other playbook.',
-    related: ['divergence', 'rsi', 'volume']
-  },
-  {
-    id: 'XABC_FIB', cat: 'bot', title: 'Playbook: XABC Trend Fibonacci (learning mode)',
-    summary: 'From the TraderDemircan Trend Fibonacci + XABCD script: after a swing X to A, a rejection at B (0.382 or 0.5 retrace), targeting C = B minus the X-A move.',
-    identify: 'X is the highest high of the last 50 candles (lowest low for the mirrored long), A the lowest low after it. B is the 0.5 retrace while price is below it, otherwise 0.382. The formation is valid while price has not gone beyond B since A. The trigger candle reaches B and closes back away from it.',
-    meaning: 'A measured pullback inside a move often stalls at the 0.382 - 0.5 retracement before the move continues by a similar distance.',
-    trade: 'Entry at the rejection close, stop beyond the next Fibonacci level (0.5 or 0.618), target C when it is 1.2R to 5R away, otherwise your trend R multiple.',
-    pitfalls: 'Needs a real swing (at least 3 ATR). In a reversal the retrace keeps going to 0.618-0.786 and beyond. Also learned as a filter (price at B of a formation, position in the swing) for every other playbook.',
-    related: ['fibonacci', 'trend_structure', 'support_resistance']
   },
   {
     id: 'meta_filter', cat: 'bot', title: 'The learned AI filter',

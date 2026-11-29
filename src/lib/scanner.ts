@@ -1,6 +1,7 @@
 import { normalizeSymbol, type Candle, type JournalEntry, type Regime, type Settings } from '../engine/types';
 import { buildHtf, htfIndexAt, regimeAt } from '../engine/regime';
-import { buildLtf, evaluate } from '../engine/strategies';
+import { buildLtf, evaluate, type UsedCross } from '../engine/strategies';
+import { ema } from '../engine/ta';
 import { advanceEntry, gate, playbookHealth, resolved, retrain, type PlaybookHealth } from '../engine/journal';
 import type { MetaModel } from '../engine/meta';
 import { TF_MS } from '../engine/time';
@@ -9,7 +10,6 @@ import { loadJournal, loadModel, saveJournal, saveModel } from './storage';
 import { alertSignal } from './notify';
 import type { StrategyId } from '../engine/types';
 import { getState, postState, ServerError, serverSettings, settingsKey, type StateResponse } from './server';
-import { history, type Rec } from '../engine/archive';
 
 export type ServerMode = 'off' | 'connecting' | 'on' | 'error';
 export interface ServerView {
@@ -31,6 +31,18 @@ export interface SymbolState {
 }
 
 const MAX_CANDLES = 1000;
+
+function usedCrossFor(journal: JournalEntry[], symbol: string, ltf: string): UsedCross {
+  let long: number | undefined;
+  let short: number | undefined;
+  for (const e of journal) {
+    if (e.signal.symbol !== symbol || e.signal.ltf !== ltf) continue;
+    const t = e.signal.crossTime ?? e.signal.time;
+    if (e.signal.side === 'LONG') long = long === undefined ? t : Math.max(long, t);
+    else short = short === undefined ? t : Math.max(short, t);
+  }
+  return { long, short };
+}
 
 export class Scanner {
   settings: Settings;
@@ -58,24 +70,6 @@ export class Scanner {
   remote = false;
   /** which timeframe bot these numbers belong to ('main' here; a ProfileFeed view says '15m') */
   viewProfile = 'main';
-  /** the server's compact archive of older closed trades */
-  archive: Rec[] = [];
-  private av = -1;
-  /** your "I took it" (1) / "Skipped" (0) marks on shown signals, by signal id */
-  took: Record<string, [number, number]> = {};
-  /** the server's automatic coin list (every liquid Binance USDT perpetual it watches) */
-  universe: import('../engine/universe').Universe | null = null;
-  /** everything learning and the stats pages use: archive + live journal */
-  get history(): JournalEntry[] {
-    if (!this.archive.length) return this.journal;
-    // decoding the archive is heavy: only redo it when the archive, journal or settings changed
-    const c = this.histCache;
-    if (c && c.a === this.archive && c.j === this.journal && c.s === this.settings) return c.out;
-    const out = history(this.archive, this.journal, this.settings);
-    this.histCache = { a: this.archive, j: this.journal, s: this.settings, out };
-    return out;
-  }
-  private histCache: { a: Rec[]; j: JournalEntry[]; s: Settings; out: JournalEntry[] } | null = null;
   server: ServerView = { mode: 'off', error: '', info: null, checkedAt: 0 };
   private ver = -1;
   private priceTimer: ReturnType<typeof setInterval> | null = null;
@@ -170,7 +164,7 @@ export class Scanner {
     const pass = this.settings.reviewPasscode;
     let r: StateResponse;
     try {
-      r = await getState(pass, this.remote ? this.ver : -1, undefined, this.remote ? this.av : -1);
+      r = await getState(pass, this.remote ? this.ver : -1);
     } catch (e) {
       const err = e as ServerError;
       if (this.remote && (err.code === 'offline' || err.status >= 500 && err.code !== 'no_redis' && err.code !== 'no_passcode')) {
@@ -211,13 +205,9 @@ export class Scanner {
       }
       r.journal.forEach((e) => this.seen.add(e.signal.id));
       this.journal = r.journal;
-      if (r.archive) this.archive = r.archive; // otherwise unchanged since our copy
-      if (r.av !== undefined) this.av = r.av;
-      if (r.took) this.took = r.took;
-      if (r.universe !== undefined) this.universe = r.universe;
       this.model = r.model ?? null;
       this.ver = r.status.ver;
-      this.health = playbookHealth(this.history, this.settings);
+      this.health = playbookHealth(this.journal, this.settings);
       if (r.settings) this.serverKey = settingsKey(r.settings);
     }
     // whichever side changed settings last wins: the agent's tuning reaches this device,
@@ -228,7 +218,7 @@ export class Scanner {
         const adopted = { ...this.settings, ...serverSettings(r.settings), editedAt: at } as Settings;
         this.settings = adopted;
         this.serverKey = settingsKey(r.settings);
-        this.health = playbookHealth(this.history, adopted);
+        this.health = playbookHealth(this.journal, adopted);
         this.onServerSettings?.(adopted);
       } else await this.pushSettings();
     }
@@ -248,30 +238,10 @@ export class Scanner {
     this.emit();
   }
 
-  /** mark a shown signal as taken (1), skipped (0) or clear the mark (null) */
-  async markTook(id: string, mark: 1 | 0 | null) {
-    const before = this.took;
-    const next = { ...this.took };
-    if (mark === null) delete next[id];
-    else next[id] = [mark, Date.now()];
-    this.took = next;
-    this.emit();
-    if (!this.remote) return;
-    try {
-      const r = await postState(this.settings.reviewPasscode, { action: 'took', id, mark });
-      if ((r as any)?.took) this.took = (r as any).took;
-    } catch (e: any) {
-      this.took = before;
-      this.server = { ...this.server, error: `Could not save your mark: ${e?.message ?? e}` };
-    }
-    this.emit();
-  }
-
   private async serverAction(body: Record<string, unknown>) {
     try {
       await postState(this.settings.reviewPasscode, body);
       this.ver = -1;
-      this.av = -1;
       await this.poll();
     } catch (e: any) {
       this.server = { ...this.server, error: e?.message ?? String(e) };
@@ -340,7 +310,7 @@ export class Scanner {
       const lastCandle = L[L.length - 1];
       let isActive = false;
       if (H?.length) {
-        const r = evaluate(sym, buildLtf(L), L.length - 1, buildHtf(H), this.settings, this.btcCtx());
+        const r = evaluate(sym, buildLtf(L, this.settings.pine), L.length - 1, buildHtf(H), this.settings, usedCrossFor(this.journal, sym, this.settings.ltf));
         if (r.signal && !this.journal.some((e) => e.signal.id === r.signal!.id)) {
           const g = gate(r.signal, this.model, this.health, this.settings);
           r.signal.pWin = g.pWin;
@@ -391,9 +361,10 @@ export class Scanner {
         continue;
       }
       if ((e.lastT ?? e.signal.time) + step < candles[0].t) continue; // unverifiable gap
+      const emaVals = s.pine?.useEmaExit ? ema(candles.map((x) => x.c), s.pine.emaLength) : null;
       let cur = e;
-      for (const k of candles) {
-        cur = advanceEntry(cur, k, s);
+      for (let kIdx = 0; kIdx < candles.length; kIdx++) {
+        cur = advanceEntry(cur, candles[kIdx], s, emaVals?.[kIdx]);
         if (cur.outcome !== 'OPEN') break;
       }
       if (cur.outcome !== 'OPEN') resolvedNow++;
@@ -572,7 +543,7 @@ export class Scanner {
       const L = this.ltf.get(symbol);
       const H = this.htf.get(symbol);
       const stt = this.state.get(symbol);
-      if (L && H && stt) stt.note = evaluate(symbol, buildLtf(L), L.length - 1, buildHtf(H), s).note;
+      if (L && H && stt) stt.note = evaluate(symbol, buildLtf(L, s.pine), L.length - 1, buildHtf(H), s, usedCrossFor(this.journal, symbol, s.ltf)).note;
       if (!this.afterCloseTimer) {
         this.afterCloseTimer = setTimeout(() => {
           this.afterCloseTimer = null;
@@ -581,11 +552,17 @@ export class Scanner {
       }
       return;
     }
+    this.refreshState(symbol);
+    const L = this.ltf.get(symbol);
+    const H = this.htf.get(symbol);
+    const lctx = L ? buildLtf(L, s.pine) : null;
+    const emaAtClose = lctx && L![L!.length - 1]?.t === closedCandle.t ? lctx.ema9[L!.length - 1] : undefined;
+
     // 1) advance open trades (live + silently tracked ones) with this closed candle
     let nResolved = 0;
     this.journal = this.journal.map((e) => {
       if (e.signal.symbol !== symbol || e.outcome !== 'OPEN' || e.signal.ltf !== s.ltf) return e;
-      const n = advanceEntry(e, closedCandle, s);
+      const n = advanceEntry(e, closedCandle, s, emaAtClose);
       if (n.outcome !== 'OPEN') nResolved++;
       return n;
     });
@@ -596,13 +573,9 @@ export class Scanner {
     }
 
     // 2) look for a new setup on this freshly closed candle (never on a forming one)
-    this.refreshState(symbol);
-    const L = this.ltf.get(symbol);
-    const H = this.htf.get(symbol);
-    if (!L || !H) return;
+    if (!L || !H || !lctx) return;
     const hasOpen = this.journal.some((e) => e.signal.symbol === symbol && e.outcome === 'OPEN' && e.signal.ltf === s.ltf);
-    const lctx = buildLtf(L);
-    const r = evaluate(symbol, lctx, L.length - 1, buildHtf(H), s, this.btcCtx());
+    const r = evaluate(symbol, lctx, L.length - 1, buildHtf(H), s, usedCrossFor(this.journal, symbol, s.ltf));
     const stt = this.state.get(symbol);
     if (stt) stt.note = r.note;
     if (!r.signal || hasOpen) {
@@ -635,12 +608,6 @@ export class Scanner {
     this.journal.push(entry);
     this.persist();
     if (status === 'ACTIVE') void alertSignal(r.signal, s);
-  }
-
-  /** BTC on the regime timeframe (for the with/against BTC learning feature) */
-  private btcCtx() {
-    const b = this.htf.get('BTCUSDT');
-    return b && b.length > 60 ? buildHtf(b) : null;
   }
 
   retrainNow() {

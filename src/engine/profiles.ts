@@ -2,10 +2,24 @@
  * Timeframe profiles: the main bot (settings.ltf / settings.htf, stored under the original keys) plus
  * extra bots such as 15m / 4h. Each profile learns only from its own trades.
  */
-import { DEFAULT_TUNE, type ProfileCfg, type Settings, type TunedParams } from './types.js';
+import { cleanPineConfig, DEFAULT_TUNE, onlyConfluenceEnabled, type PineConfig, type ProfileCfg, type Settings, type TunedParams } from './types.js';
 import { TF_MS } from './time.js';
 
 export const MAIN = 'main';
+
+const STRATEGY_PINE_KEYS: (keyof PineConfig)[] = [
+  'rewardUsd', 'atrMultiplier', 'useAtrFilter', 'useEmaExit', 'requireHtfTrend',
+  'adxThreshold', 'cciLevel', 'confirmationBars', 'rsiBuyLevel', 'rsiSellLevel', 'emaSlopeBars'
+];
+
+function mergeStrategyPine(base: PineConfig, patch?: Partial<PineConfig> | null): PineConfig {
+  if (!patch) return base;
+  const picked: Partial<PineConfig> = {};
+  for (const k of STRATEGY_PINE_KEYS) {
+    if (patch[k] !== undefined) (picked as any)[k] = patch[k];
+  }
+  return cleanPineConfig({ ...base, ...picked });
+}
 
 export interface ProfileInfo {
   id: string;
@@ -16,7 +30,7 @@ export interface ProfileInfo {
 
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-z0-9]{1,8}$/.test(id) && id !== MAIN;
 
-/** keep only well-formed extra profiles (at most 3, unique, real timeframes, not the main timeframe) */
+/** keep only well-formed extra profiles (at most 5, unique, real timeframes, not the main timeframe) */
 export function cleanProfiles(list: unknown, mainLtf: string): ProfileCfg[] {
   const out: ProfileCfg[] = [];
   for (const p of Array.isArray(list) ? list : []) {
@@ -25,10 +39,10 @@ export function cleanProfiles(list: unknown, mainLtf: string): ProfileCfg[] {
     const t = p.tuned;
     const tuned: TunedParams | null =
       t && typeof t.tpR === 'number' && typeof t.minSlPct === 'number' && typeof t.metaThreshold === 'number' && t.enabled && typeof t.enabled === 'object'
-        ? { tpR: t.tpR, minSlPct: t.minSlPct, metaThreshold: t.metaThreshold, tune: { ...DEFAULT_TUNE, ...(t.tune ?? {}) }, enabled: { ...t.enabled } }
+        ? { tpR: t.tpR, minSlPct: t.minSlPct, metaThreshold: t.metaThreshold, tune: { ...DEFAULT_TUNE, ...(t.tune ?? {}) }, enabled: onlyConfluenceEnabled(), ...(t.pine ? { pine: { ...t.pine } } : {}) }
         : null;
     out.push({ id: p.id, ltf: p.ltf, htf: p.htf, enabled: p.enabled !== false, tuned });
-    if (out.length >= 3) break;
+    if (out.length >= 5) break;
   }
   return out;
 }
@@ -49,24 +63,57 @@ export const hasProfile = (s: Settings, id: string) => profileList(s).some((p) =
  * timeframes, and (once its agent has tuned it) its own tuned values.
  */
 export function settingsFor(s: Settings, id: string): Settings {
-  if (!id || id === MAIN) return s;
+  if (!id || id === MAIN) {
+    if (s.pine && s.enabled?.EMA9_VWAP_CONFLUENCE && !s.enabled?.TREND_FVG_RETEST) return s;
+    return { ...s, pine: cleanPineConfig(s.pine), enabled: onlyConfluenceEnabled() };
+  }
+  const basePine = cleanPineConfig(s.pine);
   const p = cleanProfiles(s.profiles, s.ltf).find((x) => x.id === id);
-  if (!p) return s;
+  if (!p) return { ...s, pine: basePine, enabled: onlyConfluenceEnabled() };
   const t = p.tuned;
   return {
     ...s,
     ltf: p.ltf,
     htf: p.htf,
-    ...(t ? { tpR: t.tpR, minSlPct: t.minSlPct, metaThreshold: t.metaThreshold, tune: { ...t.tune }, enabled: { ...s.enabled, ...t.enabled } } : {})
+    pine: mergeStrategyPine(basePine, t?.pine),
+    enabled: onlyConfluenceEnabled(),
+    ...(t ? { tpR: t.tpR, minSlPct: t.minSlPct, metaThreshold: t.metaThreshold, tune: { ...t.tune } } : {})
   };
 }
 
 /** write tuned values back: main -> the shared settings, extra profile -> its own copy */
 export function withTuned(s: Settings, id: string, t: TunedParams): Settings {
-  if (!id || id === MAIN) return { ...s, tpR: t.tpR, minSlPct: t.minSlPct, metaThreshold: t.metaThreshold, tune: { ...t.tune }, enabled: { ...t.enabled } };
+  const en = onlyConfluenceEnabled();
+  if (!id || id === MAIN) {
+    const base = cleanPineConfig(s.pine);
+    return {
+      ...s,
+      tpR: t.tpR,
+      minSlPct: t.minSlPct,
+      metaThreshold: t.metaThreshold,
+      tune: { ...t.tune },
+      enabled: en,
+      ...(t.pine
+        ? {
+            pine: cleanPineConfig({
+              ...base,
+              adxThreshold: t.pine.adxThreshold ?? base.adxThreshold,
+              cciLevel: t.pine.cciLevel ?? base.cciLevel,
+              confirmationBars: t.pine.confirmationBars ?? base.confirmationBars,
+              rsiBuyLevel: t.pine.rsiBuyLevel ?? base.rsiBuyLevel,
+              rsiSellLevel: t.pine.rsiSellLevel ?? base.rsiSellLevel
+            })
+          }
+        : {})
+    };
+  }
   return {
     ...s,
-    profiles: cleanProfiles(s.profiles, s.ltf).map((p) => (p.id === id ? { ...p, tuned: { ...t, tune: { ...t.tune }, enabled: { ...t.enabled } } } : p))
+    profiles: cleanProfiles(s.profiles, s.ltf).map((p) =>
+      p.id === id
+        ? { ...p, tuned: { ...t, tune: { ...t.tune }, enabled: en, ...((t.pine || p.tuned?.pine) ? { pine: { ...(p.tuned?.pine ?? {}), ...(t.pine ?? {}) } } : {}) } }
+        : p
+    )
   };
 }
 

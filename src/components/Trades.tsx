@@ -224,8 +224,8 @@ function TradeRow({
           <div className="grid4">
             <div><div className="label">Entry</div><div className="mono">{fmtPrice(s.entry)}</div></div>
             <div><div className="label">Stop {pct(s.slPct, 2)}</div><div className="mono down-t">{fmtPrice(s.sl)}</div></div>
-            <div><div className="label">Target {s.rr.toFixed(2)}R</div><div className="mono up-t">{fmtPrice(s.tp)}</div></div>
-            <div><div className="label">Leverage</div><div className="mono amber">{s.leverage}x</div></div>
+            <div><div className="label">{s.rewardUsd !== undefined ? `Target $${s.rewardUsd.toFixed(2)}` : `Target ${s.rr.toFixed(2)}R`}</div><div className="mono up-t">{fmtPrice(s.tp)}</div></div>
+            <div><div className="label">{s.qty !== undefined ? `Lev · Qty ${s.qty}` : 'Leverage'}</div><div className="mono amber">{s.leverage}x</div></div>
           </div>
           <div className="scenario">
             <div className="label">How it was planned</div>

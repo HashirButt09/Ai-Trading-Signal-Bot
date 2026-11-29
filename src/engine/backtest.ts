@@ -1,7 +1,7 @@
 import type { Candle, JournalEntry, Settings } from './types.js';
 import { buildHtf } from './regime.js';
 import { buildLtf, evaluate, WARMUP } from './strategies.js';
-import { advanceEntry, computeStats, isTracking, newEntry, rUsd, toSamples, type Stats } from './journal.js';
+import { advanceEntry, computeStats, rUsd, toSamples, type Stats } from './journal.js';
 import { predictMeta, trainMeta, type MetaModel } from './meta.js';
 
 export interface BtTrade {
@@ -30,45 +30,31 @@ export interface BacktestResult {
 }
 
 /** Walk every closed LTF candle in order, one position per symbol at a time. */
-// indicator contexts depend only on the candles, so testing many setting ideas on the same history reuses them
-const ltfMemo = new WeakMap<Candle[], ReturnType<typeof buildLtf>>();
-const htfMemo = new WeakMap<Candle[], ReturnType<typeof buildHtf>>();
-const ltfOf = (c: Candle[]) => ltfMemo.get(c) ?? (ltfMemo.set(c, buildLtf(c)), ltfMemo.get(c)!);
-const htfOf = (c: Candle[]) => htfMemo.get(c) ?? (htfMemo.set(c, buildHtf(c)), htfMemo.get(c)!);
-
-export function runBacktest(symbol: string, ltfCandles: Candle[], htfCandles: Candle[], s: Settings, btcHtf?: Candle[] | null): BacktestResult {
-  const L = ltfOf(ltfCandles);
-  const H = htfOf(htfCandles);
-  const B = btcHtf && btcHtf.length > 60 ? (symbol.startsWith('BTC') ? H : htfOf(btcHtf)) : null;
+export function runBacktest(symbol: string, ltfCandles: Candle[], htfCandles: Candle[], s: Settings): BacktestResult {
+  const L = buildLtf(ltfCandles, s.pine);
+  const H = buildHtf(htfCandles);
   const trades: BtTrade[] = [];
   let busyUntil = -1;
-  let cooldownUntil = -1;
+  let lastLongCross: number | undefined;
+  let lastShortCross: number | undefined;
 
   for (let i = WARMUP; i < ltfCandles.length - 1; i++) {
-    if (i <= busyUntil || i <= cooldownUntil) continue;
-    const r = evaluate(symbol, L, i, H, s, B);
+    if (i <= busyUntil) continue;
+    const r = evaluate(symbol, L, i, H, s, { long: lastLongCross, short: lastShortCross });
     if (!r.signal) continue;
 
-    let e: JournalEntry = newEntry(r.signal, 'ACTIVE');
+    if (r.signal.side === 'LONG') lastLongCross = r.signal.crossTime ?? r.signal.time;
+    else lastShortCross = r.signal.crossTime ?? r.signal.time;
+
+    let e: JournalEntry = { signal: r.signal, status: 'ACTIVE', outcome: 'OPEN', rNet: 0, barsOpen: 0 };
     let j = i + 1;
-    let exit = -1;
-    // follow the trade to its exit, and keep following the exit-lab plans until they finish too
     for (; j < ltfCandles.length; j++) {
-      e = advanceEntry(e, ltfCandles[j], s);
-      if (exit < 0 && e.outcome !== 'OPEN') exit = j;
-      if (!isTracking(e)) break;
+      e = advanceEntry(e, ltfCandles[j], s, L.ema9[j]);
+      if (e.outcome !== 'OPEN') break;
     }
     if (e.outcome === 'OPEN') break; // ran out of data - ignore unresolved trade
-    if (isTracking(e)) {
-      // out of data while some lab plan was still running: leave those plans out (never guess a result)
-      const exits = e.exits ? Object.fromEntries(Object.entries(e.exits).filter(([, st]) => st && st.outcome !== 'OPEN')) : undefined;
-      const stops = e.stops && Object.values(e.stops).some((x) => x?.outcome === 'OPEN') ? undefined : e.stops;
-      e = { ...e, exits, stops, ...(e.entryAlt?.outcome === 'OPEN' ? { entryAlt: undefined } : {}) };
-    }
-    j = exit;
     trades.push({ entry: e, exitIdx: j, pnlUsd: e.rNet * rUsd(e.signal) });
     busyUntil = j;
-    cooldownUntil = j + 3;
   }
 
   return summarize(symbol, ltfCandles.length, trades, s);
